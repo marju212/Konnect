@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # Run by hand, e.g. to check a fork's main on macOS before installing it there.
+  workflow_dispatch:
 
 # A new push to the same branch/PR supersedes the previous run.
 concurrency:
