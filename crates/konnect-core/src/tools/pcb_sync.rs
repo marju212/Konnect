@@ -184,7 +184,12 @@ struct PadReach {
 enum CopperPiece {
     /// A track or arc piece; `layer` is its board layer, `None` when unknown
     /// (then it may touch a pad on any layer).
-    Segment { a: Point, b: Point, half_width: f64, layer: Option<i32> },
+    Segment {
+        a: Point,
+        b: Point,
+        half_width: f64,
+        layer: Option<i32>,
+    },
     /// A via: it reaches every copper layer.
     Disc { at: Point, radius: f64 },
 }
@@ -202,7 +207,11 @@ impl RoutedCopper {
     /// Whether routed copper of `net` reaches any pad of `footprint` numbered
     /// `number`. A pad Konnect has no geometry for counts as touched.
     fn touches_pad(&self, footprint: &BoardFootprint, number: &str, net: &str) -> bool {
-        let pads: Vec<&PadReach> = footprint.pad_reach.iter().filter(|pad| pad.number == number).collect();
+        let pads: Vec<&PadReach> = footprint
+            .pad_reach
+            .iter()
+            .filter(|pad| pad.number == number)
+            .collect();
         if pads.is_empty() {
             return true;
         }
@@ -211,16 +220,21 @@ impl RoutedCopper {
         };
         pads.iter().any(|pad| {
             pieces.iter().any(|piece| match piece {
-                CopperPiece::Segment { layer: Some(layer), .. }
-                    if pad.layers.as_ref().is_some_and(|layers| !layers.contains(layer)) =>
+                CopperPiece::Segment {
+                    layer: Some(layer), ..
+                } if pad
+                    .layers
+                    .as_ref()
+                    .is_some_and(|layers| !layers.contains(layer)) =>
                 {
                     false
                 }
-                CopperPiece::Segment { a, b, half_width, .. } => {
-                    point_segment_distance(&pad.at, a, b) <= pad.radius + half_width + 0.01
-                }
+                CopperPiece::Segment {
+                    a, b, half_width, ..
+                } => point_segment_distance(&pad.at, a, b) <= pad.radius + half_width + 0.01,
                 CopperPiece::Disc { at, radius } => {
-                    ((pad.at.x - at.x).powi(2) + (pad.at.y - at.y).powi(2)).sqrt() <= pad.radius + radius + 0.01
+                    ((pad.at.x - at.x).powi(2) + (pad.at.y - at.y).powi(2)).sqrt()
+                        <= pad.radius + radius + 0.01
                 }
             })
         })
@@ -997,7 +1011,8 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
             // the live copper, any routed net blocks.
             let blocked = match &board.copper {
                 Some(copper) => {
-                    let touched = !old_net.is_empty() && copper.touches_pad(footprint, number, old_net);
+                    let touched =
+                        !old_net.is_empty() && copper.touches_pad(footprint, number, old_net);
                     if !touched && !copper.zone_net_unknown {
                         for net in [old_net, new_net] {
                             if copper.poured(net) {
@@ -1007,7 +1022,10 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
                     }
                     touched || copper.zone_net_unknown
                 }
-                None => board.routed_nets.contains_key(old_net) || board.routed_nets.contains_key(new_net),
+                None => {
+                    board.routed_nets.contains_key(old_net)
+                        || board.routed_nets.contains_key(new_net)
+                }
             };
             if blocked {
                 diagnostics.push(conflict(
@@ -1074,7 +1092,11 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
         counts,
         changes,
         // A conflicted plan reassigns nothing, so it leaves no fill stale.
-        zones_to_refill: if diagnostics.is_empty() { zones_to_refill } else { BTreeSet::new() },
+        zones_to_refill: if diagnostics.is_empty() {
+            zones_to_refill
+        } else {
+            BTreeSet::new()
+        },
         diagnostics,
         unassigned,
         // Set by the handler from the snapshot this plan was made against.
@@ -1101,7 +1123,9 @@ fn pad_property_warnings<'a>(
         let mut block = None;
         while let Some(relative) = board_source[from..].find(&needle) {
             let at = from + relative;
-            if let Some(found) = konnect_sexp::writer::find_enclosing_block(board_source, "footprint", at) {
+            if let Some(found) =
+                konnect_sexp::writer::find_enclosing_block(board_source, "footprint", at)
+            {
                 block = Some(found);
                 break;
             }
@@ -1558,17 +1582,41 @@ fn apply_footprint_fields(
     // two first-class fields on both the instance and its definition, every
     // other field as a hidden typed `Field` item, updated in place when the
     // board already has one of that name.
-    let anchor = footprint.position.clone();
+    let anchor = footprint.position;
     let layer = footprint.layer;
     for (name, text) in &symbol_fields.fields {
         match name.as_str() {
             "Datasheet" => {
-                set_first_class_field(&mut footprint.datasheet_field, name, text, anchor.as_ref(), layer);
-                set_first_class_field(&mut definition.datasheet_field, name, text, anchor.as_ref(), layer);
+                set_first_class_field(
+                    &mut footprint.datasheet_field,
+                    name,
+                    text,
+                    anchor.as_ref(),
+                    layer,
+                );
+                set_first_class_field(
+                    &mut definition.datasheet_field,
+                    name,
+                    text,
+                    anchor.as_ref(),
+                    layer,
+                );
             }
             "Description" => {
-                set_first_class_field(&mut footprint.description_field, name, text, anchor.as_ref(), layer);
-                set_first_class_field(&mut definition.description_field, name, text, anchor.as_ref(), layer);
+                set_first_class_field(
+                    &mut footprint.description_field,
+                    name,
+                    text,
+                    anchor.as_ref(),
+                    layer,
+                );
+                set_first_class_field(
+                    &mut definition.description_field,
+                    name,
+                    text,
+                    anchor.as_ref(),
+                    layer,
+                );
             }
             _ => set_custom_field(definition, reference, name, text, anchor.as_ref(), layer)?,
         }
@@ -1695,7 +1743,9 @@ fn set_custom_field(
         }
         let mut field =
             kiapi::board::types::Field::decode(item.value.as_slice()).with_context(|| {
-                format!("footprint {reference} has a field KiCad sent in a form Konnect cannot read")
+                format!(
+                    "footprint {reference} has a field KiCad sent in a form Konnect cannot read"
+                )
             })?;
         if field.name != name {
             continue;
@@ -2148,7 +2198,8 @@ fn snapshot_board(client: &konnect_ipc::KiCadIpcClient, board: &Path) -> Result<
         })
     };
     let net_of = |net: Option<&kiapi::board::types::Net>| {
-        net.map(|net| net.name.clone()).filter(|name| !name.is_empty())
+        net.map(|net| net.name.clone())
+            .filter(|name| !name.is_empty())
     };
     for item in client.get_items_in(document.clone(), ObjectType::KotPcbTrace)? {
         // KOT_PCB_TRACE also lists vias and arcs: decode by declared type.
@@ -2157,9 +2208,26 @@ fn snapshot_board(client: &konnect_ipc::KiCadIpcClient, board: &Path) -> Result<
         }
         if let Ok(track) = kiapi::board::types::Track::decode(item.value.as_slice()) {
             record_routed_net(&mut routed_nets, track.net.as_ref());
-            if let (Some(net), Some(a), Some(b)) = (net_of(track.net.as_ref()), mm(track.start.as_ref()), mm(track.end.as_ref())) {
-                let half_width = track.width.as_ref().map(|w| konnect_ipc::builders::nm_to_mm(w.value_nm) / 2.0).unwrap_or(0.0);
-                copper.pieces.entry(net).or_default().push(CopperPiece::Segment { a, b, half_width, layer: Some(track.layer) });
+            if let (Some(net), Some(a), Some(b)) = (
+                net_of(track.net.as_ref()),
+                mm(track.start.as_ref()),
+                mm(track.end.as_ref()),
+            ) {
+                let half_width = track
+                    .width
+                    .as_ref()
+                    .map(|w| konnect_ipc::builders::nm_to_mm(w.value_nm) / 2.0)
+                    .unwrap_or(0.0);
+                copper
+                    .pieces
+                    .entry(net)
+                    .or_default()
+                    .push(CopperPiece::Segment {
+                        a,
+                        b,
+                        half_width,
+                        layer: Some(track.layer),
+                    });
             }
         }
     }
@@ -2169,11 +2237,30 @@ fn snapshot_board(client: &konnect_ipc::KiCadIpcClient, board: &Path) -> Result<
         }
         if let Ok(arc) = kiapi::board::types::Arc::decode(item.value.as_slice()) {
             record_routed_net(&mut routed_nets, arc.net.as_ref());
-            if let (Some(net), Some(a), Some(m), Some(b)) = (net_of(arc.net.as_ref()), mm(arc.start.as_ref()), mm(arc.mid.as_ref()), mm(arc.end.as_ref())) {
-                let half_width = arc.width.as_ref().map(|w| konnect_ipc::builders::nm_to_mm(w.value_nm) / 2.0).unwrap_or(0.0);
+            if let (Some(net), Some(a), Some(m), Some(b)) = (
+                net_of(arc.net.as_ref()),
+                mm(arc.start.as_ref()),
+                mm(arc.mid.as_ref()),
+                mm(arc.end.as_ref()),
+            ) {
+                let half_width = arc
+                    .width
+                    .as_ref()
+                    .map(|w| konnect_ipc::builders::nm_to_mm(w.value_nm) / 2.0)
+                    .unwrap_or(0.0);
                 let pieces = copper.pieces.entry(net).or_default();
-                pieces.push(CopperPiece::Segment { a: a.clone(), b: m.clone(), half_width, layer: Some(arc.layer) });
-                pieces.push(CopperPiece::Segment { a: m, b, half_width, layer: Some(arc.layer) });
+                pieces.push(CopperPiece::Segment {
+                    a,
+                    b: m,
+                    half_width,
+                    layer: Some(arc.layer),
+                });
+                pieces.push(CopperPiece::Segment {
+                    a: m,
+                    b,
+                    half_width,
+                    layer: Some(arc.layer),
+                });
             }
         }
     }
@@ -2187,10 +2274,20 @@ fn snapshot_board(client: &konnect_ipc::KiCadIpcClient, board: &Path) -> Result<
                 let radius = via
                     .pad_stack
                     .as_ref()
-                    .and_then(|stack| stack.copper_layers.iter().filter_map(|layer| layer.size.as_ref()).next())
+                    .and_then(|stack| {
+                        stack
+                            .copper_layers
+                            .iter()
+                            .filter_map(|layer| layer.size.as_ref())
+                            .next()
+                    })
                     .map(|size| konnect_ipc::builders::nm_to_mm(size.x_nm.max(size.y_nm)) / 2.0)
                     .unwrap_or(0.5);
-                copper.pieces.entry(net).or_default().push(CopperPiece::Disc { at, radius });
+                copper
+                    .pieces
+                    .entry(net)
+                    .or_default()
+                    .push(CopperPiece::Disc { at, radius });
             }
         }
     }
@@ -2386,7 +2483,7 @@ fn board_symbol_fields(
 ) -> SymbolFields {
     use konnect_ipc::gen::kiapi;
 
-    let first_class =|instance: &Option<kiapi::board::types::Field>,
+    let first_class = |instance: &Option<kiapi::board::types::Field>,
                        definition: &Option<kiapi::board::types::Field>| {
         if instance.is_some() {
             field_text(instance)
@@ -2573,8 +2670,7 @@ fn prepare_footprint_source(
     let description_and_keywords = super::library_footprint::description_and_keywords(&root);
     let models = super::library_footprint::models(&root).map_err(unsupported)?;
     let net_ties = super::library_footprint::net_ties(&root).map_err(unsupported)?;
-    let zone_connection =
-        super::library_footprint::zone_connection(&root).map_err(unsupported)?;
+    let zone_connection = super::library_footprint::zone_connection(&root).map_err(unsupported)?;
     let (width, height) = footprint_dimensions(&pads, &graphics);
     Ok(PreparedFootprint {
         pads,
@@ -4019,8 +4115,18 @@ mod tests {
         };
         let mut footprint = board_resistor("R1", Some("/sheet/existing"));
         footprint.pad_reach = vec![
-            PadReach { number: "1".to_string(), at: Point { x: 0.2, y: 2.0 }, radius: 0.6, layers: None },
-            PadReach { number: "2".to_string(), at: Point { x: 1.8, y: 2.0 }, radius: 0.6, layers: None },
+            PadReach {
+                number: "1".to_string(),
+                at: Point { x: 0.2, y: 2.0 },
+                radius: 0.6,
+                layers: None,
+            },
+            PadReach {
+                number: "2".to_string(),
+                at: Point { x: 1.8, y: 2.0 },
+                radius: 0.6,
+                layers: None,
+            },
         ];
         let mut board = board_with(vec![footprint]);
         board.routed_nets = BTreeMap::from([("VCC".to_string(), vcc.len())]);
@@ -4043,7 +4149,10 @@ mod tests {
         }];
         let plan = pad_move_plan(far, &[]);
         assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
-        assert!(!plan.diagnostics.iter().any(|d| d.code == "routed_pad_net_change"));
+        assert!(!plan
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "routed_pad_net_change"));
     }
 
     #[test]
@@ -4055,7 +4164,10 @@ mod tests {
             layer: None,
         }];
         assert_eq!(pad_move_plan(track, &[]).status, PlanStatus::Conflict);
-        let via = vec![CopperPiece::Disc { at: Point { x: 0.2, y: 3.0 }, radius: 0.45 }];
+        let via = vec![CopperPiece::Disc {
+            at: Point { x: 0.2, y: 3.0 },
+            radius: 0.45,
+        }];
         assert_eq!(pad_move_plan(via, &[]).status, PlanStatus::Conflict);
     }
 
@@ -4092,7 +4204,10 @@ mod tests {
             layer: None,
         };
         assert!(copper(vec![unknown]).touches_pad(&footprint, "1", "VCC"));
-        let via = CopperPiece::Disc { at: Point { x: 0.2, y: 2.4 }, radius: 0.3 };
+        let via = CopperPiece::Disc {
+            at: Point { x: 0.2, y: 2.4 },
+            radius: 0.3,
+        };
         assert!(copper(vec![via]).touches_pad(&footprint, "1", "VCC"));
         // A plated pad (layers unknown) is reached from any layer.
         footprint.pad_reach[0].layers = None;
@@ -4139,8 +4254,18 @@ mod tests {
         };
         let mut footprint = board_resistor("R1", Some("/sheet/existing"));
         footprint.pad_reach = vec![
-            PadReach { number: "1".to_string(), at: Point { x: 0.2, y: 2.0 }, radius: 0.6, layers: None },
-            PadReach { number: "2".to_string(), at: Point { x: 1.8, y: 2.0 }, radius: 0.6, layers: None },
+            PadReach {
+                number: "1".to_string(),
+                at: Point { x: 0.2, y: 2.0 },
+                radius: 0.6,
+                layers: None,
+            },
+            PadReach {
+                number: "2".to_string(),
+                at: Point { x: 1.8, y: 2.0 },
+                radius: 0.6,
+                layers: None,
+            },
         ];
         let mut board = board_with(vec![footprint]);
         board.copper = Some(RoutedCopper {
@@ -5292,7 +5417,10 @@ mod tests {
         let usb = pad_property_warnings(board, ["U10"]);
         assert_eq!(usb.len(), 1);
         assert!(usb[0].message.contains("pad_prop_mechanical"));
-        assert!(!usb[0].message.contains("mechanical, pad_prop_mechanical"), "listed once");
+        assert!(
+            !usb[0].message.contains("mechanical, pad_prop_mechanical"),
+            "listed once"
+        );
     }
 
     fn plan_adding(changes: Vec<PlannedChange>) -> SyncPlan {
@@ -6385,29 +6513,40 @@ mod tests {
 
     #[test]
     fn copper_zone_reports_its_net_and_rule_area_none() {
-        use konnect_ipc::gen::kiapi::board::types::{zone::Settings, CopperZoneSettings, Net, Zone};
+        use konnect_ipc::gen::kiapi::board::types::{
+            zone::Settings, CopperZoneSettings, Net, Zone,
+        };
         let copper = Zone::decode(
             &include_bytes!("../../tests/fixtures/issue_474_copper_zone_0.ipc.bin")[..],
         )
         .expect("captured copper zone");
-        let keepout = Zone::decode(
-            &include_bytes!("../../tests/fixtures/issue_474_zone_0.ipc.bin")[..],
-        )
-        .expect("captured rule area");
+        let keepout =
+            Zone::decode(&include_bytes!("../../tests/fixtures/issue_474_zone_0.ipc.bin")[..])
+                .expect("captured rule area");
         // KiCad 10 does report a copper zone's net (this capture is a live one).
         assert!(matches!(zone_copper_net(&copper), ZoneNet::Net(net) if net.name == "GND"));
         assert!(matches!(zone_copper_net(&keepout), ZoneNet::RuleArea));
 
-        let mut named = Zone::default();
-        named.settings = Some(Settings::CopperSettings(CopperZoneSettings {
-            net: Some(Net { name: "GND".into(), ..Default::default() }),
+        let named = Zone {
+            settings: Some(Settings::CopperSettings(CopperZoneSettings {
+                net: Some(Net {
+                    name: "GND".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
             ..Default::default()
-        }));
+        };
         assert!(matches!(zone_copper_net(&named), ZoneNet::Net(net) if net.name == "GND"));
 
-        let mut unnamed = Zone::default();
-        unnamed.settings = Some(Settings::CopperSettings(CopperZoneSettings::default()));
+        let unnamed = Zone {
+            settings: Some(Settings::CopperSettings(CopperZoneSettings::default())),
+            ..Default::default()
+        };
         assert!(matches!(zone_copper_net(&unnamed), ZoneNet::Unknown));
-        assert!(matches!(zone_copper_net(&Zone::default()), ZoneNet::Unknown));
+        assert!(matches!(
+            zone_copper_net(&Zone::default()),
+            ZoneNet::Unknown
+        ));
     }
 }

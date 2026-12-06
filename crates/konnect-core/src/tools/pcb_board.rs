@@ -1545,8 +1545,14 @@ async fn handle_delete_zone(
     ctx: &ToolContext,
 ) -> anyhow::Result<CallToolResult> {
     let board = get_path(args, "board")?;
-    let uuid = args.get("uuid").and_then(|v| v.as_str()).map(str::to_string);
-    let name = args.get("name").and_then(|v| v.as_str()).map(str::to_string);
+    let uuid = args
+        .get("uuid")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let name = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let uuid = match (uuid, name) {
         (Some(uuid), None) => uuid,
         (None, Some(name)) => {
@@ -1573,15 +1579,20 @@ async fn handle_delete_zone(
                             reason: "no zone on the requested board has this name".to_string(),
                         },
                         format!(
-                            "No zone named '{name}' on the requested board. No board item was deleted."
-                        ),
+                        "No zone named '{name}' on the requested board. No board item was deleted."
+                    ),
                     ))
                 }
                 several => {
                     let candidates = several
                         .iter()
                         .map(|zone| {
-                            format!("{} ({} on {})", zone.uuid, zone.net_name, zone.layers.join(","))
+                            format!(
+                                "{} ({} on {})",
+                                zone.uuid,
+                                zone.net_name,
+                                zone.layers.join(",")
+                            )
                         })
                         .collect::<Vec<_>>();
                     return Ok(CallToolResult::error_kind(
@@ -1598,15 +1609,13 @@ async fn handle_delete_zone(
                 }
             }
         }
-        _ => {
-            return Ok(CallToolResult::error_kind(
-                ToolErrorKind::InvalidArgument {
-                    field: "uuid".to_string(),
-                    reason: "give exactly one of uuid and name".to_string(),
-                },
-                "Give exactly one of 'uuid' and 'name' to select the zone. No board item was deleted.",
-            ))
-        }
+        _ => return Ok(CallToolResult::error_kind(
+            ToolErrorKind::InvalidArgument {
+                field: "uuid".to_string(),
+                reason: "give exactly one of uuid and name".to_string(),
+            },
+            "Give exactly one of 'uuid' and 'name' to select the zone. No board item was deleted.",
+        )),
     };
 
     let board_ipc = board.clone();
@@ -5879,8 +5888,12 @@ mod delete_zone_tests {
                 *deletes_in.lock().unwrap() += 1;
                 let request =
                     kiapi::common::commands::DeleteItems::decode(command.value.as_slice()).unwrap();
-                let gone: Vec<String> = request.item_ids.iter().map(|id| id.value.clone()).collect();
-                held_in.lock().unwrap().retain(|(uuid, _)| !gone.contains(uuid));
+                let gone: Vec<String> =
+                    request.item_ids.iter().map(|id| id.value.clone()).collect();
+                held_in
+                    .lock()
+                    .unwrap()
+                    .retain(|(uuid, _)| !gone.contains(uuid));
                 return Some(konnect_ipc::builders::pack_any(
                     &kiapi::common::commands::DeleteItemsResponse {
                         header: None,
@@ -5970,7 +5983,10 @@ mod delete_zone_tests {
             (json!({ "board": path, "uuid": "track-1" }), "stale_target"),
             (json!({ "board": path, "name": "B" }), "stale_target"),
             (json!({ "board": path }), "invalid_argument"),
-            (json!({ "board": path, "uuid": "z-1", "name": "A" }), "invalid_argument"),
+            (
+                json!({ "board": path, "uuid": "z-1", "name": "A" }),
+                "invalid_argument",
+            ),
         ] {
             let result = handle_delete_zone(&args, &ctx).await.unwrap();
             assert!(result.is_error, "{args} unexpectedly succeeded");

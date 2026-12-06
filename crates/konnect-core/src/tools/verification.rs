@@ -2115,7 +2115,9 @@ mod tests {
         .unwrap();
         assert!(!added.is_error);
         let text = tokio::fs::read_to_string(&rules_path).await.unwrap();
-        assert!(text.contains("# why c\n# exists\n(rule \"c\" (constraint track_width (min 0.2mm)))"));
+        assert!(
+            text.contains("# why c\n# exists\n(rule \"c\" (constraint track_width (min 0.2mm)))")
+        );
 
         let deleted = handle_set_custom_rule(
             &json!({"board": board, "name": "b", "delete": true}),
@@ -2150,7 +2152,9 @@ mod tests {
         let text = tokio::fs::read_to_string(&rules_path).await.unwrap();
         assert!(!text.contains("old line"));
         assert!(text.contains("# first\n(rule \"a\""));
-        assert!(text.contains("\n\n# new text\n# second\n(rule \"b\"\n\t(constraint clearance (min 0.25mm)))"));
+        assert!(text.contains(
+            "\n\n# new text\n# second\n(rule \"b\"\n\t(constraint clearance (min 0.25mm)))"
+        ));
     }
 
     #[tokio::test]
@@ -2164,7 +2168,10 @@ mod tests {
         for (name, rule) in [
             ("a", "(rule \"a\" (constraint clearance (min 0.2mm))"),
             ("a", "(rule \"b\" (constraint clearance (min 0.2mm)))"),
-            ("a", "(rule \"a\" (constraint clearance (min 0.2mm))) (extra)"),
+            (
+                "a",
+                "(rule \"a\" (constraint clearance (min 0.2mm))) (extra)",
+            ),
             ("a", "(rule \"a\" (condition \"unterminated))"),
         ] {
             let result = handle_set_custom_rule(
@@ -2175,7 +2182,10 @@ mod tests {
             .unwrap();
             assert!(result.is_error, "accepted {rule}");
         }
-        assert_eq!(tokio::fs::read_to_string(&rules_path).await.unwrap(), original);
+        assert_eq!(
+            tokio::fs::read_to_string(&rules_path).await.unwrap(),
+            original
+        );
     }
 
     /// #410 stage 1: the number is the distance between two placement

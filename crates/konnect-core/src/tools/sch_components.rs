@@ -2450,9 +2450,8 @@ fn symbol_flag_value_span(
                 let rest = &content[name_start..end];
                 if let Some(after) = rest.strip_prefix(flag) {
                     if after.starts_with([' ', '\t', '\r', '\n']) {
-                        let value_start = name_start
-                            + flag.len()
-                            + (after.len() - after.trim_start().len());
+                        let value_start =
+                            name_start + flag.len() + (after.len() - after.trim_start().len());
                         let value_len = content[value_start..end]
                             .find(|c: char| c == ')' || c.is_whitespace())?;
                         return Some((value_start, value_start + value_len));
@@ -2491,7 +2490,11 @@ fn set_symbol_flag(
             })?;
         match &content[value_start..value_end] {
             current if current == wanted => {}
-            "yes" | "no" => edits.push(SexpEdit::replace(value_start, value_end, wanted.to_string())),
+            "yes" | "no" => edits.push(SexpEdit::replace(
+                value_start,
+                value_end,
+                wanted.to_string(),
+            )),
             other => {
                 return Err(format!(
                     "'{reference}' has ({flag} {other}), expected yes or no"
@@ -3128,8 +3131,10 @@ async fn handle_edit_schematic_component(
         let mut seen = serde_json::Map::new();
         let mut missed = Vec::new();
         for (name, wanted) in &requested_flags {
-            let values: Vec<Option<bool>> =
-                placed.iter().map(|symbol| symbol_flag(symbol, name)).collect();
+            let values: Vec<Option<bool>> = placed
+                .iter()
+                .map(|symbol| symbol_flag(symbol, name))
+                .collect();
             if placed.is_empty() || values.iter().any(|value| *value != Some(*wanted)) {
                 missed.push(name.clone());
             }
@@ -3144,7 +3149,12 @@ async fn handle_edit_schematic_component(
                 "'{reference}' was written but the committed file does not show {} as requested; \
                  inspect it before retrying: {}",
                 missed.join(", "),
-                serde_json::Value::Object(result["attributes"].as_object().cloned().unwrap_or_default())
+                serde_json::Value::Object(
+                    result["attributes"]
+                        .as_object()
+                        .cloned()
+                        .unwrap_or_default()
+                )
             )));
         }
     }

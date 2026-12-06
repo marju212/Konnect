@@ -142,7 +142,11 @@ fn zone_preimage(zone: &kiapi::board::types::Zone) -> IpcZonePreimage {
         _ => String::new(),
     };
     IpcZonePreimage {
-        uuid: zone.id.as_ref().map(|id| id.value.clone()).unwrap_or_default(),
+        uuid: zone
+            .id
+            .as_ref()
+            .map(|id| id.value.clone())
+            .unwrap_or_default(),
         name: zone.name.clone(),
         net_name,
         layers: zone
@@ -3010,13 +3014,19 @@ impl KiCadIpcClient {
     /// Delete one via by UUID, then read the vias back to prove it is gone.
     /// Returns `Ok(None)` without deleting anything when the UUID is not a
     /// via on the requested board.
-    pub fn delete_via_verified(&self, requested: &Path, uuid: &str) -> Result<Option<IpcViaPreimage>> {
+    pub fn delete_via_verified(
+        &self,
+        requested: &Path,
+        uuid: &str,
+    ) -> Result<Option<IpcViaPreimage>> {
         let document = self.find_open_board(requested)?;
         let vias = |document| -> Result<Vec<kiapi::board::types::Via>> {
             Ok(self
                 .get_items_in(document, kiapi::common::types::KiCadObjectType::KotPcbVia)?
                 .iter()
-                .filter_map(|item| decode_as::<kiapi::board::types::Via>(item, "kiapi.board.types.Via"))
+                .filter_map(|item| {
+                    decode_as::<kiapi::board::types::Via>(item, "kiapi.board.types.Via")
+                })
                 .collect())
         };
         let Some(via) = vias(document.clone())?
@@ -3036,12 +3046,18 @@ impl KiCadIpcClient {
             .iter()
             .any(|candidate| candidate.id.as_ref().is_some_and(|id| id.value == uuid));
         if remains {
-            anyhow::bail!("KiCad accepted deletion of via '{}' but read-back still reports it", uuid);
+            anyhow::bail!(
+                "KiCad accepted deletion of via '{}' but read-back still reports it",
+                uuid
+            );
         }
         Ok(Some(IpcViaPreimage {
             uuid: uuid.to_string(),
             net_name: via.net.map(|net| net.name).unwrap_or_default(),
-            position: via.position.map(point_in_mm).unwrap_or(IpcVector2 { x: 0.0, y: 0.0 }),
+            position: via
+                .position
+                .map(point_in_mm)
+                .unwrap_or(IpcVector2 { x: 0.0, y: 0.0 }),
         }))
     }
 
@@ -3091,7 +3107,10 @@ impl KiCadIpcClient {
             .iter()
             .any(|candidate| candidate.uuid == uuid);
         if remains {
-            anyhow::bail!("KiCad accepted deletion of zone '{}' but read-back still reports it", uuid);
+            anyhow::bail!(
+                "KiCad accepted deletion of zone '{}' but read-back still reports it",
+                uuid
+            );
         }
         Ok(Some(zone))
     }

@@ -243,7 +243,6 @@ impl std::fmt::Display for IpcSelectionObservationError {
 
 impl std::error::Error for IpcSelectionObservationError {}
 
-
 /// What a zone (copper pour or rule area) on the board is, as observed before
 /// a deletion: enough for the caller to recognise it and to recreate it.
 #[derive(Debug, Clone, PartialEq)]

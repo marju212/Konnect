@@ -1006,7 +1006,12 @@ async fn handle_edit_footprint_pad(
             value.get("y").and_then(serde_json::Value::as_f64),
         ) {
             (Some(x), Some(y)) => Some((x, y)),
-            _ => return Ok(invalid_library_argument("at", "must be an object with numeric x and y")),
+            _ => {
+                return Ok(invalid_library_argument(
+                    "at",
+                    "must be an object with numeric x and y",
+                ))
+            }
         },
     };
     if at.is_some() && match_all {
@@ -1019,7 +1024,12 @@ async fn handle_edit_footprint_pad(
         None | Some(serde_json::Value::Null) => false,
         Some(value) => match value.as_bool() {
             Some(delete) => delete,
-            None => return Ok(invalid_library_argument("delete", "must be a boolean when supplied")),
+            None => {
+                return Ok(invalid_library_argument(
+                    "delete",
+                    "must be a boolean when supplied",
+                ))
+            }
         },
     };
     if args.get("drill").is_some() && args.get("drill_slot").is_some() {
@@ -1029,7 +1039,11 @@ async fn handle_edit_footprint_pad(
         ));
     }
     if let Some(slot) = args.get("drill_slot") {
-        let valid = |key: &str| slot.get(key).and_then(serde_json::Value::as_f64).is_some_and(|v| v > 0.0);
+        let valid = |key: &str| {
+            slot.get(key)
+                .and_then(serde_json::Value::as_f64)
+                .is_some_and(|v| v > 0.0)
+        };
         if !valid("width") || !valid("height") {
             return Ok(invalid_library_argument(
                 "drill_slot",
@@ -1038,7 +1052,17 @@ async fn handle_edit_footprint_pad(
         }
     }
     if delete {
-        let edit_fields = ["new_number", "x", "y", "width", "height", "shape", "drill", "drill_slot", "zone_connect"];
+        let edit_fields = [
+            "new_number",
+            "x",
+            "y",
+            "width",
+            "height",
+            "shape",
+            "drill",
+            "drill_slot",
+            "zone_connect",
+        ];
         if let Some(field) = edit_fields.iter().find(|field| args.get(**field).is_some()) {
             return Ok(invalid_library_argument(
                 field,
@@ -1093,7 +1117,11 @@ async fn handle_edit_footprint_pad(
         if delete {
             // Take the pad's own line with it, so no blank line is left behind.
             let line_start = content[..start].rfind('\n').map_or(start, |newline| {
-                if content[newline + 1..start].trim().is_empty() { newline } else { start }
+                if content[newline + 1..start].trim().is_empty() {
+                    newline
+                } else {
+                    start
+                }
             });
             edits.push(SexpEdit::replace(line_start, end, ""));
             if !match_all {
@@ -1472,9 +1500,9 @@ fn edit_footprint_pad_block(
             new_pad.replace_range(size_pos..size_end, &format!("(size {width} {height})"));
         }
     }
-    let slot = args.get("drill_slot").and_then(|slot| {
-        Some((slot.get("width")?.as_f64()?, slot.get("height")?.as_f64()?))
-    });
+    let slot = args
+        .get("drill_slot")
+        .and_then(|slot| Some((slot.get("width")?.as_f64()?, slot.get("height")?.as_f64()?)));
     let drill_text = match (args["drill"].as_f64(), slot) {
         (Some(drill), _) => Some(format!("(drill {drill})")),
         (None, Some((width, height))) => Some(format!("(drill oval {width} {height})")),
@@ -4674,8 +4702,8 @@ async fn handle_delete_symbol(
         }
         search_from = at + token.len();
     }
-    let (block_start, start) = found
-        .ok_or_else(|| anyhow::anyhow!("Symbol '{}' not found in library", symbol_name))?;
+    let (block_start, start) =
+        found.ok_or_else(|| anyhow::anyhow!("Symbol '{}' not found in library", symbol_name))?;
 
     // Walk forward to find end of block (depth count)
     let mut depth = 0i32;
@@ -10348,15 +10376,28 @@ mod pad_select_and_delete_tests {
         let moved = call(&fp, json!({ "pad_number": "", "at": { "x": 1.13, "y": 1.13 }, "x": 1.0, "y": 1.0, "width": 1.2, "height": 1.2 })).await;
         assert!(!moved.is_error, "{moved:?}");
         let written = std::fs::read_to_string(&fp).unwrap();
-        assert!(written.contains("(at 1 1)") || written.contains("(at 1.0 1.0)"), "{written}");
-        assert!(written.contains("(at -1.13 -1.13)") && written.contains("(at 0 0)"), "{written}");
+        assert!(
+            written.contains("(at 1 1)") || written.contains("(at 1.0 1.0)"),
+            "{written}"
+        );
+        assert!(
+            written.contains("(at -1.13 -1.13)") && written.contains("(at 0 0)"),
+            "{written}"
+        );
 
-        let deleted = call(&fp, json!({ "pad_number": "", "at": { "x": 0.0, "y": 0.0 }, "delete": true })).await;
+        let deleted = call(
+            &fp,
+            json!({ "pad_number": "", "at": { "x": 0.0, "y": 0.0 }, "delete": true }),
+        )
+        .await;
         assert!(!deleted.is_error, "{deleted:?}");
         let written = std::fs::read_to_string(&fp).unwrap();
         assert_eq!(written.matches("(pad \"\"").count(), 2, "{written}");
         assert!(!written.contains("(at 0 0)"), "{written}");
-        assert!(!written.contains("\n\n"), "a blank line was left behind: {written}");
+        assert!(
+            !written.contains("\n\n"),
+            "a blank line was left behind: {written}"
+        );
         assert!(written.contains("(pad \"1\""), "{written}");
         parse_sexp(&written).unwrap();
     }
@@ -10372,7 +10413,10 @@ mod pad_select_and_delete_tests {
         let written = std::fs::read_to_string(&fp).unwrap();
         assert!(written.contains("(drill oval 0.6 1.4)"), "{written}");
         assert!(written.contains("(size 1 1.8)"), "{written}");
-        assert!(written.contains("(drill oval 0.6 1.7)") && written.contains("(size 1 2.1)"), "the other pad changed: {written}");
+        assert!(
+            written.contains("(drill oval 0.6 1.7)") && written.contains("(size 1 2.1)"),
+            "the other pad changed: {written}"
+        );
         let both = call(&fp, json!({ "pad_number": "SH", "drill": 0.8, "drill_slot": { "width": 0.6, "height": 1.4 } })).await;
         assert!(both.is_error);
     }

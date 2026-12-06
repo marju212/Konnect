@@ -119,10 +119,9 @@ pub(crate) fn apply_extras(
     definition.attributes = Some(extras.description_and_keywords.clone());
     definition.net_ties = extras.net_ties.clone();
     definition.items.extend(
-        extras
-            .models
-            .iter()
-            .map(|model| konnect_ipc::builders::pack_any(model, "kiapi.board.types.Footprint3DModel")),
+        extras.models.iter().map(|model| {
+            konnect_ipc::builders::pack_any(model, "kiapi.board.types.Footprint3DModel")
+        }),
     );
     Ok(())
 }
