@@ -853,7 +853,15 @@ async fn handle_create_footprint(
 
     // Courtyard, silk, fab, text, and pin-1 marker, derived from pad geometry.
     let graphics = if pad_geoms.is_empty() {
-        String::new()
+        // A footprint without pads (a board outline, a logo, a keep-out) still
+        // carries a reference and a value, as every KiCad footprint does:
+        // placing a footprint replaces its reference, and `place_component`
+        // refused one written without them. Both go on F.Fab, since there is
+        // no part on the board to label.
+        format!(
+            "\n  (fp_text reference \"REF**\" (at 0 -1 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))\n  (fp_text value \"{}\" (at 0 1 0) (layer \"F.Fab\") (effects (font (size 1 1) (thickness 0.15))))",
+            name
+        )
     } else {
         build_footprint_graphics(args, name, &pad_geoms)
     };
@@ -6925,6 +6933,22 @@ mod tests {
         assert!(s.contains("(model \"x.wrl\""));
         assert!(s.contains("(rotate (xyz 0 0 90)"));
         assert!(s.contains("(scale (xyz 1 1 1)"));
+    }
+
+    #[tokio::test]
+    async fn create_footprint_without_pads_keeps_reference_and_value() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("OUTLINE.kicad_mod");
+        let args = json!({
+            "output": out.to_string_lossy(),
+            "name": "Board_Outline",
+            "pads": []
+        });
+        let res = handle_create_footprint(&args, &test_ctx()).await.unwrap();
+        assert!(!res.is_error);
+        let c = std::fs::read_to_string(&out).unwrap();
+        assert!(c.contains("(fp_text reference \"REF**\""), "{c}");
+        assert!(c.contains("(fp_text value \"Board_Outline\""), "{c}");
     }
 
     #[tokio::test]
