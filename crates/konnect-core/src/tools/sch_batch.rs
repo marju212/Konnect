@@ -309,6 +309,26 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_add_schematic_text(args, ctx).await }
         ),
         tool!(
+            "edit_schematic_text",
+            "Replace the content of a free text annotation on the sheet (a top-level `(text …)` \
+             item, as add_schematic_text writes one), found by its uuid or by its exact position. \
+             Its position, font and justification stay as they are. Text inside a symbol's \
+             library graphics is never matched. Refuses, writing nothing, when no annotation or \
+             more than one matches.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "schematic": { "type": "string", "description": "Path to .kicad_sch file" },
+                    "text": { "type": "string", "description": "The new content; newlines become line breaks" },
+                    "uuid": { "type": "string", "description": "The annotation's uuid (preferred)" },
+                    "x": { "type": "number", "description": "X of the annotation's anchor in mm, with y, when no uuid is given" },
+                    "y": { "type": "number", "description": "Y of the annotation's anchor in mm, with x, when no uuid is given" }
+                },
+                "required": ["schematic", "text"]
+            }),
+            |args, ctx| async move { handle_edit_schematic_text(args, ctx).await }
+        ),
+        tool!(
             "get_schematic_layout",
             "Return a compact spatial summary of the schematic: component positions, \
              transformed drawing/pin bounds (excluding free text), and optionally wire segments \
@@ -1687,16 +1707,9 @@ async fn handle_add_schematic_text(
     };
     let uuid = new_uuid();
 
-    // Escape for a KiCad quoted string. Newlines and tabs must become their
-    // two-character escapes: KiCad's reader rejects a literal newline inside
-    // quotes, and it fails at the *file* level — a multi-line annotation makes
-    // the whole schematic unloadable with only "Failed to load schematic".
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\r', "")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t");
+    // A multi-line annotation with a literal newline makes the whole schematic
+    // unloadable with only "Failed to load schematic"; the helper escapes it.
+    let escaped = escape_schematic_text(&text);
 
     let text_sexp = format!(
         "\n  (text \"{escaped}\"\n    (at {x} {y} {rotation})\n    \
@@ -1719,6 +1732,179 @@ async fn handle_add_schematic_text(
         "justify": justify,
         "font": font_sexp,
         "uuid": uuid
+    })))
+}
+
+/// Escape text for a KiCad quoted string. Newlines and tabs become their
+/// two-character escapes: KiCad's reader rejects a literal newline inside
+/// quotes and then refuses the whole file.
+fn escape_schematic_text(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "")
+        .replace('\n', "\\n")
+        .replace('\t', "\\t")
+}
+
+/// One top-level `(text …)` annotation located in the raw file text.
+struct TextBlock {
+    /// Byte span of the quoted content, quotes included.
+    quoted: (usize, usize),
+    uuid: Option<String>,
+    at: Option<(f64, f64)>,
+}
+
+/// The top-level text annotations of a schematic, with the byte span of each
+/// one's quoted content. Library graphics' `(text …)` items are nested in
+/// `lib_symbols` and are not direct children of `kicad_sch`, so they never
+/// appear here.
+fn top_level_text_blocks(content: &str) -> Vec<TextBlock> {
+    let bytes = content.as_bytes();
+    let mut out = Vec::new();
+    for (start, end) in konnect_sexp::writer::find_direct_child_blocks(content, "kicad_sch") {
+        let block = &content[start..end];
+        let Some(rest) = block.strip_prefix("(text") else {
+            continue;
+        };
+        if !rest.starts_with(|c: char| c.is_whitespace()) {
+            continue; // (text_box …) and the like
+        }
+        let mut i = start + "(text".len();
+        while i < end && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= end || bytes[i] != b'"' {
+            continue;
+        }
+        let q0 = i;
+        i += 1;
+        let mut escape = false;
+        while i < end {
+            let b = bytes[i];
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                break;
+            }
+            i += 1;
+        }
+        if i >= end {
+            continue;
+        }
+        let q1 = i + 1;
+        let tail = &content[q1..end];
+        let uuid = tail.find("(uuid \"").and_then(|k| {
+            let from = k + "(uuid \"".len();
+            tail[from..]
+                .find('"')
+                .map(|len| tail[from..from + len].to_string())
+        });
+        let at = tail.find("(at ").and_then(|k| {
+            let mut nums = tail[k + 4..]
+                .split(|c: char| c.is_whitespace() || c == ')')
+                .filter(|t| !t.is_empty())
+                .map(|t| t.parse::<f64>());
+            match (nums.next(), nums.next()) {
+                (Some(Ok(x)), Some(Ok(y))) => Some((x, y)),
+                _ => None,
+            }
+        });
+        out.push(TextBlock {
+            quoted: (q0, q1),
+            uuid,
+            at,
+        });
+    }
+    out
+}
+
+async fn handle_edit_schematic_text(
+    args: &serde_json::Value,
+    _ctx: &crate::tools::ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let sch_path = get_path(args, "schematic")?;
+    let text = match require_str(args, "text") {
+        Ok(v) => v.to_string(),
+        Err(e) => return Ok(e),
+    };
+    let uuid = opt_str(args, "uuid").map(str::to_string);
+    let point = match (&args["x"], &args["y"]) {
+        (Value::Null, Value::Null) => None,
+        (x, y) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => {
+                return Ok(invalid_arg(
+                    "x",
+                    "x and y must both be numbers when a position is given",
+                ))
+            }
+        },
+    };
+    if uuid.is_none() && point.is_none() {
+        return Ok(invalid_arg(
+            "uuid",
+            "give the annotation's uuid, or x and y",
+        ));
+    }
+
+    let content = read_consistent(&sch_path)?;
+    let expected = content.clone();
+    let blocks = top_level_text_blocks(&content);
+    let matched: Vec<&TextBlock> = blocks
+        .iter()
+        .filter(|b| match &uuid {
+            Some(u) => b.uuid.as_deref() == Some(u.as_str()),
+            None => {
+                let (x, y) = point.expect("checked above");
+                b.at.is_some_and(|(bx, by)| points_coincident(bx, by, x, y, 1e-3))
+            }
+        })
+        .collect();
+    let block = match matched.as_slice() {
+        [one] => *one,
+        [] => {
+            let found: Vec<String> = blocks
+                .iter()
+                .map(|b| {
+                    let at =
+                        b.at.map(|(x, y)| format!("({x}, {y})"))
+                            .unwrap_or_else(|| "(no position)".into());
+                    format!("{} at {at}", b.uuid.as_deref().unwrap_or("no uuid"))
+                })
+                .collect();
+            return Ok(CallToolResult::error(format!(
+                "No text annotation matches; the sheet has {}: {}",
+                blocks.len(),
+                found.join("; ")
+            )));
+        }
+        many => {
+            return Ok(CallToolResult::error(format!(
+                "{} text annotations share that position; give the uuid",
+                many.len()
+            )))
+        }
+    };
+
+    let (q0, q1) = block.quoted;
+    let previous = content[q0 + 1..q1 - 1].to_string();
+    let new_content = apply_edits(
+        content,
+        vec![SexpEdit::replace(
+            q0,
+            q1,
+            format!("\"{}\"", escape_schematic_text(&text)),
+        )],
+    );
+    write_atomic_if_unchanged(&sch_path, &expected, &new_content)?;
+
+    Ok(CallToolResult::json(&json!({
+        "edited": block.uuid,
+        "at": block.at.map(|(x, y)| json!({ "x": x, "y": y })),
+        "previous": previous,
+        "text": text
     })))
 }
 
@@ -4703,5 +4889,91 @@ mod batch_connect_options_tests {
         assert!(def.input_validator.is_valid(&args(0.0)));
         assert!(def.input_validator.is_valid(&args(2.54)));
         assert!(!def.input_validator.is_valid(&args(-1.0)));
+    }
+}
+
+#[cfg(test)]
+mod edit_text_tests {
+    use super::*;
+    use crate::tools::{ServerConfig, ToolContext};
+    use std::io::Write;
+    use std::sync::Arc;
+
+    /// A sheet with two annotations, and a library symbol whose graphics hold a
+    /// `(text …)` at the same position as the first: the library's must never
+    /// be matched.
+    const SCH: &str = "(kicad_sch\n\t(version 20260306)\n\t(generator \"eeschema\")\n\t(uuid \"root\")\n\t(lib_symbols\n\t\t(symbol \"X:Y\"\n\t\t\t(symbol \"Y_0_1\"\n\t\t\t\t(text \"lib\"\n\t\t\t\t\t(at 10 20 0)\n\t\t\t\t)\n\t\t\t)\n\t\t)\n\t)\n\t(text \"first \\\"note\\\"\\nline two\"\n\t\t(exclude_from_sim no)\n\t\t(at 10 20 0)\n\t\t(effects\n\t\t\t(font\n\t\t\t\t(size 1.27 1.27)\n\t\t\t)\n\t\t\t(justify left bottom)\n\t\t)\n\t\t(uuid \"t-1\")\n\t)\n\t(text \"second\"\n\t\t(at 50 60 0)\n\t\t(uuid \"t-2\")\n\t)\n\t(sheet_instances\n\t\t(path \"/\" (page \"1\"))\n\t)\n)\n";
+
+    async fn edit(args: serde_json::Value) -> (String, CallToolResult) {
+        let mut f = tempfile::NamedTempFile::with_suffix(".kicad_sch").unwrap();
+        f.write_all(SCH.as_bytes()).unwrap();
+        f.flush().unwrap();
+        let def = tools()
+            .into_iter()
+            .find(|t| t.name == "edit_schematic_text")
+            .unwrap();
+        let cfg = ServerConfig {
+            kicad_cli: String::new(),
+            kicad_binary: String::new(),
+            ipc_address: String::new(),
+            project_dir: None,
+            jlcpcb_db_path: None,
+            auto_load_toolsets: false,
+            eager_toolsets: false,
+        };
+        let ctx = Arc::new(ToolContext::new(
+            cfg,
+            Arc::new(crate::router::ToolRouter::new()),
+        ));
+        let mut args = args;
+        args["schematic"] = json!(f.path().to_str().unwrap());
+        let result = (def.handler)(&args, ctx).await.unwrap();
+        (std::fs::read_to_string(f.path()).unwrap(), result)
+    }
+
+    #[tokio::test]
+    async fn edits_by_uuid_and_keeps_the_rest_of_the_block() {
+        let (out, result) = edit(json!({ "uuid": "t-1", "text": "new \"one\"\nnext" })).await;
+        assert!(!result.is_error, "{result:?}");
+        assert!(
+            out.contains(
+                "(text \"new \\\"one\\\"\\nnext\"\n\t\t(exclude_from_sim no)\n\t\t(at 10 20 0)"
+            ),
+            "got:\n{out}"
+        );
+        assert!(out.contains("(uuid \"t-1\")"));
+        assert!(
+            out.contains("(text \"second\""),
+            "the other annotation stays"
+        );
+        assert!(out.contains("(text \"lib\""), "the library's text stays");
+        assert_eq!(
+            out.len(),
+            SCH.len() - "first \\\"note\\\"\\nline two".len() + "new \\\"one\\\"\\nnext".len()
+        );
+    }
+
+    #[tokio::test]
+    async fn edits_by_position_and_skips_library_graphics() {
+        let (out, result) = edit(json!({ "x": 10.0, "y": 20.0, "text": "moved on" })).await;
+        assert!(!result.is_error, "{result:?}");
+        assert!(
+            out.contains("(text \"moved on\"\n\t\t(exclude_from_sim no)"),
+            "got:\n{out}"
+        );
+        assert!(
+            out.contains("(text \"lib\""),
+            "the library's text at the same point stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_without_a_match_and_writes_nothing() {
+        let (out, result) = edit(json!({ "uuid": "nope", "text": "x" })).await;
+        assert!(result.is_error);
+        assert_eq!(out, SCH);
+        let (out, result) = edit(json!({ "text": "x" })).await;
+        assert!(result.is_error);
+        assert_eq!(out, SCH);
     }
 }
