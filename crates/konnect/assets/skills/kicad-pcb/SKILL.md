@@ -261,6 +261,7 @@ geometry field is unavailable evidence, not a zero-size pad.
 | `route_trace`             | Manual segment-by-segment routing           |
 | `route_differential_pair` | Matched-length USB/LVDS/Ethernet pairs      |
 | `add_via`                 | Layer transition                            |
+| `add_tracks_and_vias`     | A computed fanout or route as one undo step |
 | `create_netclass`         | Define width/clearance rules for net groups |
 
 ### route_pad_to_pad

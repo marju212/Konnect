@@ -126,6 +126,50 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
+            "add_tracks_and_vias",
+            "Create many straight track segments and through vias on the board open in KiCad \
+             as ONE commit (one undo step), each with its own net, copper layer and size: \
+             the way to apply a computed fanout or route. Every element is checked and every \
+             net resolved before anything is created; one bad element refuses the whole batch \
+             with nothing written. The copper lives in KiCad's memory until save_project.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string" },
+                    "tracks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "net":   { "type": "string" },
+                                "layer": { "type": "string", "description": "Copper layer: F.Cu, In1.Cu..In30.Cu or B.Cu" },
+                                "x1": { "type": "number" }, "y1": { "type": "number" },
+                                "x2": { "type": "number" }, "y2": { "type": "number" },
+                                "width": { "type": "number", "description": "Track width in mm" }
+                            },
+                            "required": ["net", "layer", "x1", "y1", "x2", "y2", "width"]
+                        }
+                    },
+                    "vias": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "net":   { "type": "string" },
+                                "x": { "type": "number" }, "y": { "type": "number" },
+                                "drill": { "type": "number", "description": "Drill diameter in mm" },
+                                "size":  { "type": "number", "description": "Via pad diameter in mm, larger than the drill" }
+                            },
+                            "required": ["net", "x", "y", "drill", "size"]
+                        }
+                    }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { handle_add_tracks_and_vias(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        tool!(
             "plan_specctra_ses_import",
             "Validate a Freerouting Specctra SES against its revision-bound Konnect manifest and the exact live KiCad board. Returns every track and via that would be created; never mutates or saves the board.",
             json!({
@@ -578,6 +622,167 @@ async fn handle_add_via(
     Ok(CallToolResult::json(
         &json!({ "net": net_name, "x": x, "y": y, "drill": drill, "pad_size": pad_size }),
     ))
+}
+
+/// The most elements one `add_tracks_and_vias` call may carry: a bound on the
+/// single `CreateItems` message, far above a BGA fanout.
+const MAX_BATCH_ELEMENTS: usize = 20_000;
+
+/// A copper layer name KiCad's IPC knows: F.Cu, B.Cu or In1.Cu..In30.Cu.
+fn is_copper_layer(name: &str) -> bool {
+    name == "F.Cu"
+        || name == "B.Cu"
+        || name
+            .strip_prefix("In")
+            .and_then(|v| v.strip_suffix(".Cu"))
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|n| (1..=30).contains(&n))
+}
+
+fn batch_refusal(field: String, reason: String) -> CallToolResult {
+    CallToolResult::error_kind(
+        ToolErrorKind::InvalidArgument {
+            field: field.clone(),
+            reason: reason.clone(),
+        },
+        format!("Invalid '{field}': {reason}; nothing created"),
+    )
+}
+
+/// Parse and check the batch before any IPC: a malformed element refuses the
+/// whole call with the field that is wrong.
+#[allow(clippy::type_complexity)]
+fn parse_track_via_batch(
+    args: &serde_json::Value,
+) -> Result<
+    (
+        Vec<konnect_ipc::types::TrackSpec>,
+        Vec<konnect_ipc::types::ViaSpec>,
+    ),
+    CallToolResult,
+> {
+    let list = |key: &str| -> Result<Vec<serde_json::Value>, CallToolResult> {
+        match &args[key] {
+            serde_json::Value::Null => Ok(Vec::new()),
+            serde_json::Value::Array(items) => Ok(items.clone()),
+            _ => Err(batch_refusal(key.to_string(), "must be an array".into())),
+        }
+    };
+    let (tracks_in, vias_in) = (list("tracks")?, list("vias")?);
+    if tracks_in.is_empty() && vias_in.is_empty() {
+        return Err(batch_refusal(
+            "tracks".into(),
+            "give at least one track or via".into(),
+        ));
+    }
+    if tracks_in.len() + vias_in.len() > MAX_BATCH_ELEMENTS {
+        return Err(batch_refusal(
+            "tracks".into(),
+            format!("at most {MAX_BATCH_ELEMENTS} tracks and vias in one call"),
+        ));
+    }
+    let number = |item: &serde_json::Value, at: &str, key: &str| -> Result<f64, CallToolResult> {
+        item[key]
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| batch_refusal(format!("{at}.{key}"), "must be a finite number".into()))
+    };
+    let net = |item: &serde_json::Value, at: &str| -> Result<String, CallToolResult> {
+        item["net"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                batch_refusal(format!("{at}.net"), "must be a non-empty net name".into())
+            })
+    };
+    let mut tracks = Vec::with_capacity(tracks_in.len());
+    for (i, item) in tracks_in.iter().enumerate() {
+        let at = format!("tracks[{i}]");
+        let layer = item["layer"].as_str().unwrap_or_default();
+        if !is_copper_layer(layer) {
+            return Err(batch_refusal(
+                format!("{at}.layer"),
+                format!("'{layer}' is not a copper layer (F.Cu, In1.Cu..In30.Cu, B.Cu)"),
+            ));
+        }
+        let width = number(item, &at, "width")?;
+        if width <= 0.0 {
+            return Err(batch_refusal(
+                format!("{at}.width"),
+                "must be greater than 0".into(),
+            ));
+        }
+        let start = (number(item, &at, "x1")?, number(item, &at, "y1")?);
+        let end = (number(item, &at, "x2")?, number(item, &at, "y2")?);
+        if (start.0 - end.0).abs() < 1e-6 && (start.1 - end.1).abs() < 1e-6 {
+            return Err(batch_refusal(at, "has no length (start equals end)".into()));
+        }
+        tracks.push(konnect_ipc::types::TrackSpec {
+            net: net(item, &at)?,
+            layer: layer.to_string(),
+            width,
+            start,
+            end,
+        });
+    }
+    let mut vias = Vec::with_capacity(vias_in.len());
+    for (i, item) in vias_in.iter().enumerate() {
+        let at = format!("vias[{i}]");
+        let (drill, size) = (number(item, &at, "drill")?, number(item, &at, "size")?);
+        if drill <= 0.0 {
+            return Err(batch_refusal(
+                format!("{at}.drill"),
+                "must be greater than 0".into(),
+            ));
+        }
+        if size <= drill {
+            return Err(batch_refusal(
+                format!("{at}.size"),
+                format!("{size} mm leaves no annular ring around a {drill} mm drill"),
+            ));
+        }
+        vias.push(konnect_ipc::types::ViaSpec {
+            net: net(item, &at)?,
+            at: (number(item, &at, "x")?, number(item, &at, "y")?),
+            drill,
+            size,
+        });
+    }
+    Ok((tracks, vias))
+}
+
+async fn handle_add_tracks_and_vias(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let (tracks, vias) = match parse_track_via_batch(args) {
+        Ok(batch) => batch,
+        Err(refusal) => return Ok(refusal),
+    };
+    let (track_count, via_count) = (tracks.len(), vias.len());
+    let created = ipc!(ctx, args, |c, document| {
+        match c.add_tracks_and_vias_in(document, &tracks, &vias) {
+            Ok(created) => Ok(Ok(created)),
+            Err(error) => Ok(Err(format!("{error:#}"))),
+        }
+    });
+    let created = match created {
+        Ok(created) => created,
+        Err(message) => {
+            return Ok(CallToolResult::error(format!(
+                "Tracks and vias not created: {message}"
+            )))
+        }
+    };
+    Ok(CallToolResult::json(&json!({
+        "created": created,
+        "tracks": track_count,
+        "vias": via_count,
+        "source": "ipc",
+        "saved": false,
+        "next": "save_project keeps them in the board file"
+    })))
 }
 
 fn extension_is(path: &Path, expected: &str) -> bool {
@@ -3607,5 +3812,245 @@ mod route_pad_to_pad_tests {
             result.content
         );
         assert!(tracks.lock().unwrap().is_empty());
+    }
+}
+
+/// `add_tracks_and_vias` applies a batch as one commit, or refuses it whole.
+#[cfg(test)]
+mod add_tracks_and_vias_tests {
+    use super::*;
+    use crate::tools::pcb_board::board_mock::{ctx_talking_to, spawn_kicad_holding_board};
+    use konnect_ipc::gen::kiapi;
+    use std::sync::{Arc, Mutex};
+
+    const SAVED: &str = include_str!("../../tests/fixtures/specctra_two_resistors.kicad_pcb");
+
+    /// Every command the mock KiCad served, by type, and every item it was asked to create.
+    #[derive(Default)]
+    struct Seen {
+        commands: Vec<String>,
+        tracks: Vec<kiapi::board::types::Track>,
+        vias: Vec<kiapi::board::types::Via>,
+    }
+
+    fn spawn(board: &Path, seen: Arc<Mutex<Seen>>) -> crate::test_support::MockIpcServer {
+        spawn_kicad_holding_board(board, move |command| {
+            let name = command
+                .type_url
+                .rsplit('.')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            seen.lock().unwrap().commands.push(name.clone());
+            let bytes = command.value.as_slice();
+            match name.as_str() {
+                "GetNets" => Some(konnect_ipc::builders::pack_any(
+                    &kiapi::board::commands::NetsResponse {
+                        nets: vec![
+                            konnect_ipc::builders::net("GND", 1),
+                            konnect_ipc::builders::net("VCC", 2),
+                        ],
+                    },
+                    "kiapi.board.commands.NetsResponse",
+                )),
+                "BeginCommit" => Some(konnect_ipc::builders::pack_any(
+                    &kiapi::common::commands::BeginCommitResponse {
+                        id: Some(kiapi::common::types::Kiid {
+                            value: "batch-commit".to_string(),
+                        }),
+                    },
+                    "kiapi.common.commands.BeginCommitResponse",
+                )),
+                "EndCommit" => Some(konnect_ipc::builders::pack_any(
+                    &kiapi::common::commands::EndCommitResponse {},
+                    "kiapi.common.commands.EndCommitResponse",
+                )),
+                "CreateItems" => {
+                    let request = kiapi::common::commands::CreateItems::decode(bytes).unwrap();
+                    let mut held = seen.lock().unwrap();
+                    for item in &request.items {
+                        if item.type_url.ends_with("Track") {
+                            held.tracks.push(
+                                kiapi::board::types::Track::decode(item.value.as_slice()).unwrap(),
+                            );
+                        } else {
+                            held.vias.push(
+                                kiapi::board::types::Via::decode(item.value.as_slice()).unwrap(),
+                            );
+                        }
+                    }
+                    Some(konnect_ipc::builders::pack_any(
+                        &kiapi::common::commands::CreateItemsResponse {
+                            header: None,
+                            status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                            created_items: request
+                                .items
+                                .into_iter()
+                                .map(|item| kiapi::common::commands::ItemCreationResult {
+                                    status: Some(kiapi::common::commands::ItemStatus {
+                                        code: kiapi::common::commands::ItemStatusCode::IscOk as i32,
+                                        error_message: String::new(),
+                                    }),
+                                    item: Some(item),
+                                })
+                                .collect(),
+                        },
+                        "kiapi.common.commands.CreateItemsResponse",
+                    ))
+                }
+                _ => None,
+            }
+        })
+    }
+
+    fn board() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("specctra_two_resistors.kicad_pcb");
+        std::fs::write(&path, SAVED).unwrap();
+        (dir, path)
+    }
+
+    fn text(result: &CallToolResult) -> &str {
+        let crate::mcp::protocol::ToolContent::Text { text } = &result.content[0] else {
+            panic!("expected text");
+        };
+        text
+    }
+
+    fn mm(v: &Option<kiapi::common::types::Vector2>) -> (f64, f64) {
+        let v = v.as_ref().unwrap();
+        (
+            konnect_ipc::builders::nm_to_mm(v.x_nm),
+            konnect_ipc::builders::nm_to_mm(v.y_nm),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_batch_lands_in_one_commit_with_each_elements_own_net_layer_and_size() {
+        let (_dir, path) = board();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let server = spawn(&path, seen.clone());
+        let ctx = ctx_talking_to(server.address().to_string());
+        let args = json!({
+            "board": path,
+            "tracks": [
+                { "net": "VCC", "layer": "F.Cu", "x1": 10.0, "y1": 10.0, "x2": 10.5, "y2": 10.5, "width": 0.3 },
+                { "net": "GND", "layer": "In2.Cu", "x1": 20.0, "y1": 20.0, "x2": 25.0, "y2": 20.0, "width": 0.1 }
+            ],
+            "vias": [
+                { "net": "VCC", "x": 10.5, "y": 10.5, "drill": 0.3, "size": 0.45 },
+                { "net": "GND", "x": 11.5, "y": 10.5, "drill": 0.3, "size": 0.45 }
+            ]
+        });
+
+        let result = handle_add_tracks_and_vias(&args, &ctx).await.unwrap();
+
+        assert!(!result.is_error, "{:?}", result.content);
+        let body: serde_json::Value = serde_json::from_str(text(&result)).unwrap();
+        assert_eq!(body["created"], 4);
+        assert_eq!(body["saved"], false);
+        let held = seen.lock().unwrap();
+        let commits = |name: &str| held.commands.iter().filter(|c| *c == name).count();
+        assert_eq!(
+            (
+                commits("BeginCommit"),
+                commits("CreateItems"),
+                commits("EndCommit")
+            ),
+            (1, 1, 1),
+            "one commit carrying one CreateItems: {:?}",
+            held.commands
+        );
+        assert_eq!(held.tracks.len(), 2);
+        assert_eq!(mm(&held.tracks[0].start), (10.0, 10.0));
+        assert_eq!(mm(&held.tracks[0].end), (10.5, 10.5));
+        assert_eq!(
+            held.tracks[1].layer,
+            kiapi::board::types::BoardLayer::BlIn2Cu as i32
+        );
+        assert_eq!(held.tracks[1].net.as_ref().unwrap().name, "GND");
+        assert_eq!(
+            konnect_ipc::builders::nm_to_mm(held.tracks[1].width.as_ref().unwrap().value_nm),
+            0.1
+        );
+        assert_eq!(held.vias.len(), 2);
+        assert_eq!(mm(&held.vias[1].position), (11.5, 10.5));
+        assert_eq!(held.vias[1].net.as_ref().unwrap().name, "GND");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), SAVED);
+    }
+
+    #[tokio::test]
+    async fn a_net_the_board_lacks_refuses_the_batch_before_any_commit() {
+        let (_dir, path) = board();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let server = spawn(&path, seen.clone());
+        let ctx = ctx_talking_to(server.address().to_string());
+        let args = json!({
+            "board": path,
+            "tracks": [{ "net": "VCC", "layer": "F.Cu", "x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 0.0, "width": 0.2 }],
+            "vias": [{ "net": "+1V0", "x": 1.0, "y": 0.0, "drill": 0.3, "size": 0.45 }]
+        });
+
+        let result = handle_add_tracks_and_vias(&args, &ctx).await.unwrap();
+
+        assert!(result.is_error);
+        assert!(text(&result).contains("+1V0"), "{:?}", result.content);
+        let held = seen.lock().unwrap();
+        assert!(
+            !held
+                .commands
+                .iter()
+                .any(|c| c == "BeginCommit" || c == "CreateItems"),
+            "{:?}",
+            held.commands
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_element_is_refused_by_field_without_reaching_kicad() {
+        let (_dir, path) = board();
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let server = spawn(&path, seen.clone());
+        let ctx = ctx_talking_to(server.address().to_string());
+        let cases = [
+            (
+                json!({ "tracks": [{ "net": "VCC", "layer": "F.SilkS", "x1": 0, "y1": 0, "x2": 1, "y2": 0, "width": 0.2 }] }),
+                "tracks[0].layer",
+            ),
+            (
+                json!({ "tracks": [{ "net": "VCC", "layer": "B.Cu", "x1": 0, "y1": 0, "x2": 0, "y2": 0, "width": 0.2 }] }),
+                "tracks[0]",
+            ),
+            (
+                json!({ "vias": [{ "net": "VCC", "x": 0, "y": 0, "drill": 0.3, "size": 0.3 }] }),
+                "vias[0].size",
+            ),
+            (
+                json!({ "vias": [{ "net": "", "x": 0, "y": 0, "drill": 0.3, "size": 0.45 }] }),
+                "vias[0].net",
+            ),
+            (json!({}), "tracks"),
+        ];
+        for (mut args, field) in cases {
+            args["board"] = json!(path);
+            let result = handle_add_tracks_and_vias(&args, &ctx).await.unwrap();
+            assert!(result.is_error, "{args}");
+            assert!(
+                text(&result).contains(&format!("Invalid '{field}'")),
+                "{field}: {:?}",
+                result.content
+            );
+        }
+        assert!(seen.lock().unwrap().commands.is_empty());
+    }
+
+    #[test]
+    fn copper_layers_are_the_outer_two_and_thirty_inner() {
+        for ok in ["F.Cu", "B.Cu", "In1.Cu", "In30.Cu"] {
+            assert!(is_copper_layer(ok), "{ok}");
+        }
+        for bad in ["In0.Cu", "In31.Cu", "F.Mask", "Edge.Cuts", "", "f.cu"] {
+            assert!(!is_copper_layer(bad), "{bad}");
+        }
     }
 }

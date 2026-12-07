@@ -570,6 +570,27 @@ pub struct IpcPadMaskMargin {
     pub back_margin: Option<f64>,
 }
 
+/// A straight copper track to create: its net, copper layer, width and ends,
+/// in millimetres.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackSpec {
+    pub net: String,
+    pub layer: String,
+    pub width: f64,
+    pub start: (f64, f64),
+    pub end: (f64, f64),
+}
+
+/// A through via to create: its net, centre, drill and pad diameter, in
+/// millimetres.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViaSpec {
+    pub net: String,
+    pub at: (f64, f64),
+    pub drill: f64,
+    pub size: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcNet {
     pub name: String,

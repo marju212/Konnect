@@ -2933,6 +2933,55 @@ impl KiCadIpcClient {
             .filter(|id| !id.is_empty()))
     }
 
+    /// Create every track and via in `tracks` and `vias` on `document` as one
+    /// commit: a single undo step in KiCad.
+    ///
+    /// Every net is resolved from one `GetNets` answer before the commit
+    /// begins, so a name the board does not carry refuses the whole batch with
+    /// nothing created. KiCad's own refusal of any item fails the commit, which
+    /// [`Self::run_commit`] then drops: the batch is applied whole or not at all.
+    pub fn add_tracks_and_vias_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        tracks: &[crate::types::TrackSpec],
+        vias: &[crate::types::ViaSpec],
+    ) -> Result<usize> {
+        let nets = self.get_nets_in(document.clone())?;
+        let code_of = |name: &str| nets.iter().find(|n| n.name == name).map(|n| n.netcode);
+        let mut missing: Vec<&str> = tracks
+            .iter()
+            .map(|t| t.net.as_str())
+            .chain(vias.iter().map(|v| v.net.as_str()))
+            .filter(|name| code_of(name).is_none())
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "net(s) not on the board open in KiCad: {}; nothing created",
+                missing.join(", ")
+            );
+        }
+        let mut items = Vec::with_capacity(tracks.len() + vias.len());
+        for t in tracks {
+            let code = code_of(&t.net).expect("resolved above");
+            let track = crate::builders::build_track(
+                &t.net, code, &t.layer, t.width, t.start.0, t.start.1, t.end.0, t.end.1,
+            );
+            items.push(crate::builders::pack_any(&track, "kiapi.board.types.Track"));
+        }
+        for v in vias {
+            let code = code_of(&v.net).expect("resolved above");
+            let via = crate::builders::build_via(&v.net, code, v.at.0, v.at.1, v.drill, v.size);
+            items.push(crate::builders::pack_any(&via, "kiapi.board.types.Via"));
+        }
+        let count = items.len();
+        self.run_commit("Tracks and vias", |client| {
+            client.create_items_in(document, items)?;
+            Ok(count)
+        })
+    }
+
     /// One BGA-fanout element: a via and the stub track reaching it.
     pub fn apply_fanout(
         &self,
