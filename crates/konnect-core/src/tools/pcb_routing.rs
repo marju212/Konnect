@@ -252,7 +252,10 @@ pub fn tools() -> Vec<ToolDef> {
                     "clearance":    { "type": "number", "description": "Clearance in mm", "default": 0.2 },
                     "trace_width":  { "type": "number", "description": "Default trace width in mm", "default": 0.25 },
                     "via_drill":    { "type": "number", "description": "Via drill diameter in mm", "default": 0.4 },
-                    "via_diameter": { "type": "number", "description": "Via pad diameter in mm", "default": 0.8 }
+                    "via_diameter": { "type": "number", "description": "Via pad diameter in mm", "default": 0.8 },
+                    "diff_pair_width":   { "type": "number", "description": "Differential pair track width in mm (KiCad's diff_pair_width); written only when given" },
+                    "diff_pair_gap":     { "type": "number", "description": "Differential pair gap in mm (KiCad's diff_pair_gap); written only when given" },
+                    "diff_pair_via_gap": { "type": "number", "description": "Differential pair via gap in mm (KiCad's diff_pair_via_gap); written only when given" }
                 },
                 "required": ["board", "name"]
             }),
@@ -1488,6 +1491,9 @@ async fn handle_create_netclass(
         ("via_drill", "via_drill", 0.4),
         ("via_diameter", "via_diameter", 0.8),
     ];
+    // Set only when the caller names them: a class without a differential
+    // pair has no use for them, and an omitted one resolves from the Default.
+    const DIFF_FIELDS: [&str; 3] = ["diff_pair_width", "diff_pair_gap", "diff_pair_via_gap"];
     // Only the Default must be complete. Every other class may stay sparse.
     let is_default = name == DEFAULT_CLASS_NAME;
 
@@ -1523,6 +1529,11 @@ async fn handle_create_netclass(
                 class[key] = json!(value);
             }
         }
+        for key in DIFF_FIELDS {
+            if let Some(value) = opt_f64(args, key) {
+                class[key] = json!(value);
+            }
+        }
         // KiCad backfills from the Default, never into it, so a Default left
         // incomplete by an older Konnect can only be repaired here. Absent
         // keys only: overwriting one already set is #220.
@@ -1553,6 +1564,11 @@ async fn handle_create_netclass(
                 class[key] = json!(value);
             }
         }
+        for key in DIFF_FIELDS {
+            if let Some(value) = opt_f64(args, key) {
+                class[key] = json!(value);
+            }
+        }
         classes.push(class);
         false
     } else {
@@ -1562,6 +1578,11 @@ async fn handle_create_netclass(
         let mut class = json!({ "name": name, "priority": -1 });
         for (key, arg, default) in FIELDS {
             class[key] = json!(opt_f64(args, arg).unwrap_or(default));
+        }
+        for key in DIFF_FIELDS {
+            if let Some(value) = opt_f64(args, key) {
+                class[key] = json!(value);
+            }
         }
         classes.push(class);
         false
@@ -2446,6 +2467,43 @@ mod netclass_tests {
     /// The board file is data KiCad refuses if a netclass node lands in it;
     /// the class must go into the project file and the board must not change
     /// by a single byte.
+    /// A class for a differential pair carries the pair's width and gap,
+    /// KiCad's diff_pair_width and diff_pair_gap; a class without them stays
+    /// without them, so they resolve from the Default.
+    #[tokio::test]
+    async fn create_netclass_writes_the_differential_pair_fields_only_when_named() {
+        let (_dir, board) = fixture(true);
+        let result = create(
+            &board,
+            json!({ "name": "PCIe", "trace_width": 0.1717, "diff_pair_width": 0.1717, "diff_pair_gap": 0.2032 }),
+        )
+        .await;
+        assert!(!result.is_error, "{}", text_of(&result));
+        let result = create(&board, json!({ "name": "Power", "trace_width": 0.4 })).await;
+        assert!(!result.is_error, "{}", text_of(&result));
+        let pro = project_json(&board);
+        let classes = pro["net_settings"]["classes"].as_array().unwrap();
+        let pcie = classes.iter().find(|c| c["name"] == "PCIe").unwrap();
+        assert_eq!(pcie["diff_pair_width"], json!(0.1717));
+        assert_eq!(pcie["diff_pair_gap"], json!(0.2032));
+        assert!(pcie.get("diff_pair_via_gap").is_none());
+        let power = classes.iter().find(|c| c["name"] == "Power").unwrap();
+        assert!(power.get("diff_pair_width").is_none());
+        // An update names the gap alone and keeps the width.
+        let result = create(&board, json!({ "name": "PCIe", "diff_pair_gap": 0.127 })).await;
+        assert!(!result.is_error, "{}", text_of(&result));
+        let pro = project_json(&board);
+        let pcie = pro["net_settings"]["classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "PCIe")
+            .unwrap()
+            .clone();
+        assert_eq!(pcie["diff_pair_width"], json!(0.1717));
+        assert_eq!(pcie["diff_pair_gap"], json!(0.127));
+    }
+
     #[tokio::test]
     async fn create_netclass_writes_the_project_file_and_leaves_the_board_alone() {
         let (_dir, board) = fixture(true);
