@@ -2809,6 +2809,20 @@ async fn handle_add_zone(
     add_zone_impl(args, ctx).await
 }
 
+/// One filled shape per outline of a logo. KiCad keeps only the first outline of
+/// a board shape's polygon set (a `gr_poly` holds one), so a logo of several
+/// outlines sent as one shape lost every outline but its first; the file
+/// fallback already writes one `gr_poly` per outline.
+fn logo_shapes(
+    layer: &str,
+    polygons: &[Vec<(f64, f64)>],
+) -> Vec<konnect_ipc::gen::kiapi::board::types::BoardGraphicShape> {
+    polygons
+        .iter()
+        .map(|outline| builders::board_polygon(layer, 0.0, true, std::slice::from_ref(outline)))
+        .collect()
+}
+
 async fn handle_import_svg_logo(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -2837,9 +2851,11 @@ async fn handle_import_svg_logo(
     let layer_ipc = layer.clone();
     let placed_ipc = placed.clone();
     let ipc_attempt = attempt_ipc_write(ctx, &board_path, "SVG logo", move |c| {
-        let shape = builders::board_polygon(&layer_ipc, 0.0, true, &placed_ipc);
-        let any = builders::pack_any(&shape, "kiapi.board.types.BoardGraphicShape");
-        c.create_items(vec![any]).map(|_| ())
+        let items = logo_shapes(&layer_ipc, &placed_ipc)
+            .iter()
+            .map(|shape| builders::pack_any(shape, "kiapi.board.types.BoardGraphicShape"))
+            .collect();
+        c.create_items(items).map(|_| ())
     })
     .await?;
     if let BoardWrite::Refused(err) = ipc_attempt {
@@ -4129,6 +4145,26 @@ mod svg_logo_tests {
         assert!(sexp.contains("(fill solid)"));
         assert!(sexp.contains("(layer \"F.SilkS\")"));
         assert!(sexp.contains("(xy 1 0)") || sexp.contains("(xy 1.0 0)"));
+    }
+
+    /// Three bars become three shapes of one outline each, so that KiCad keeps
+    /// all three; one shape with three outlines kept only the first bar.
+    #[test]
+    fn a_logo_of_several_outlines_is_one_shape_per_outline() {
+        let bar = |x: f64| vec![(x, 0.0), (x + 1.0, 0.0), (x + 1.0, 5.0), (x, 5.0)];
+        let shapes = logo_shapes("B.SilkS", &[bar(0.0), bar(2.0), bar(4.0)]);
+        assert_eq!(shapes.len(), 3);
+        for shape in &shapes {
+            let geometry = shape.shape.as_ref().and_then(|s| s.geometry.as_ref());
+            match geometry {
+                Some(konnect_ipc::gen::kiapi::common::types::graphic_shape::Geometry::Polygon(
+                    set,
+                )) => {
+                    assert_eq!(set.polygons.len(), 1, "one outline per shape")
+                }
+                other => panic!("expected a polygon, got {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
