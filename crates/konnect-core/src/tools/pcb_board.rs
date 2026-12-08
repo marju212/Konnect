@@ -704,12 +704,28 @@ fn format_outline(primitives: &[OutlinePrimitive], layer: &str, width: f64) -> S
         .join("")
 }
 
-fn format_gr_text(text: &str, x: f64, y: f64, rot: f64, layer: &str, size: f64) -> String {
+/// Whether a board text on `layer` is mirrored when the caller does not say:
+/// a text on a back layer is, as KiCad's own text tool places it, so that it
+/// reads from the board's back. A front-side text never is.
+fn default_text_mirror(layer: &str) -> bool {
+    layer.starts_with("B.")
+}
+
+fn format_gr_text(
+    text: &str,
+    x: f64,
+    y: f64,
+    rot: f64,
+    layer: &str,
+    size: f64,
+    mirror: bool,
+) -> String {
     let uuid = new_uuid();
     let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    let justify = if mirror { " (justify mirror)" } else { "" };
     format!(
         "\n  (gr_text \"{escaped}\"\n    (at {x} {y} {rot})\n    (layer \"{layer}\")\n    \
-         (effects (font (size {size} {size}) (thickness 0.15)))\n    (uuid \"{uuid}\")\n  )"
+         (effects (font (size {size} {size}) (thickness 0.15)){justify})\n    (uuid \"{uuid}\")\n  )"
     )
 }
 
@@ -1251,7 +1267,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "y":         { "type": "number" },
                     "layer":     { "type": "string", "description": "Layer name", "default": "F.SilkS" },
                     "size":      { "type": "number", "description": "Font size in mm", "default": 1.0 },
-                    "rotation":  { "type": "number", "description": "Rotation in degrees", "default": 0 }
+                    "rotation":  { "type": "number", "description": "Rotation in degrees", "default": 0 },
+                    "mirror":    { "type": "boolean", "description": "Mirror the text. Default: true on a back layer (B.*), so that it reads from the board's back, as KiCad's own text tool places it; false on every other layer" }
                 },
                 "required": ["board", "text", "x", "y"]
             }),
@@ -2632,11 +2649,14 @@ async fn handle_add_board_text(
     let layer = args["layer"].as_str().unwrap_or("F.SilkS").to_string();
     let size = args["size"].as_f64().unwrap_or(1.0);
     let rotation = args["rotation"].as_f64().unwrap_or(0.0);
+    let mirror = args["mirror"]
+        .as_bool()
+        .unwrap_or_else(|| default_text_mirror(&layer));
 
     let text_ipc = text.clone();
     let layer_ipc = layer.clone();
     let fallback_reason = match attempt_ipc_write(ctx, &board_path, "board text", move |c| {
-        let bt = builders::board_text(&layer_ipc, &text_ipc, x, y, size, rotation, false);
+        let bt = builders::board_text(&layer_ipc, &text_ipc, x, y, size, rotation, mirror);
         let any = builders::pack_any(&bt, "kiapi.board.types.BoardText");
         c.create_items(vec![any]).map(|_| ())
     })
@@ -2645,14 +2665,14 @@ async fn handle_add_board_text(
         BoardWrite::Ipc(()) => {
             return Ok(CallToolResult::json(&json!({
                 "text": text, "x": x, "y": y, "layer": layer, "size": size,
-                "source": "ipc"
+                "mirror": mirror, "source": "ipc"
             })))
         }
         BoardWrite::Refused(err) => return Ok(err),
         BoardWrite::File(reason) => reason,
     };
 
-    let gr_text = format_gr_text(&text, x, y, rotation, &layer, size);
+    let gr_text = format_gr_text(&text, x, y, rotation, &layer, size, mirror);
     let content = std::fs::read_to_string(&board_path)?;
     let close_pos = content.rfind(')').unwrap_or(content.len());
     let new_content = apply_edits(content, vec![SexpEdit::insert(close_pos, gr_text)]);
@@ -2660,7 +2680,7 @@ async fn handle_add_board_text(
 
     Ok(CallToolResult::json(&json!({
         "text": text, "x": x, "y": y, "layer": layer, "size": size,
-        "source": "file",
+        "mirror": mirror, "source": "file",
         "fallback_reason": fallback_reason.evidence(),
         "warning": fallback_reason.warning()
     })))
@@ -5031,6 +5051,24 @@ mod board_write_gate_tests {
         assert_eq!(updated.matches("(gr_line").count(), 4, "{updated}");
         assert_eq!(updated.matches("(gr_arc").count(), 4, "{updated}");
         parse_sexp(&updated).expect("rounded outline remains valid KiCad S-expression");
+    }
+
+    /// A text on a back layer is mirrored unless the caller says otherwise, so
+    /// that it reads from the back, as KiCad's own text tool places it; the
+    /// file fallback writes KiCad's `(justify mirror)` for it.
+    #[test]
+    fn a_back_layer_text_is_mirrored_by_default() {
+        assert!(default_text_mirror("B.SilkS"));
+        assert!(default_text_mirror("B.Fab"));
+        assert!(!default_text_mirror("F.SilkS"));
+        assert!(!default_text_mirror("Edge.Cuts"));
+
+        let back = format_gr_text("SDO", 1.0, 2.0, 0.0, "B.SilkS", 2.0, true);
+        assert!(back.contains("(justify mirror)"), "{back}");
+        parse_sexp(&back).expect("a mirrored gr_text is valid KiCad S-expression");
+        let front = format_gr_text("SDO", 1.0, 2.0, 0.0, "F.SilkS", 2.0, false);
+        assert!(!front.contains("justify"), "{front}");
+        parse_sexp(&front).expect("a plain gr_text is valid KiCad S-expression");
     }
 
     #[tokio::test]
