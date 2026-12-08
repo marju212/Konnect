@@ -17,6 +17,7 @@ const SUPPORTED_ATTRIBUTES: &[&str] = &[
     "exclude_from_bom",
     "allow_missing_courtyard",
     "dnp",
+    "allow_soldermask_bridges",
 ];
 
 pub(super) fn tool() -> ToolDef {
@@ -510,7 +511,8 @@ mod tests {
                 "exclude_from_pos_files",
                 "exclude_from_bom",
                 "allow_missing_courtyard",
-                "dnp"
+                "dnp",
+                "allow_soldermask_bridges"
             ])
         );
     }
@@ -601,6 +603,22 @@ mod tests {
 
         let omitted = parse_update(&json!({})).unwrap_err();
         assert_eq!(omitted.field, "metadata");
+    }
+
+    #[test]
+    fn writes_allow_soldermask_bridges_for_an_aperture_over_gold_fingers() {
+        // A footprint that opens the solder mask over several pads (a card's gold
+        // fingers) needs this attribute, or KiCad's DRC reports every pad pair as a
+        // solder mask bridge.
+        let update = parse_update(&json!({
+            "attributes": ["board_only", "exclude_from_pos_files", "allow_soldermask_bridges"]
+        }))
+        .unwrap();
+        let prepared = prepare_mutation(BARE_FOOTPRINT, &update).unwrap();
+        assert!(prepared
+            .replacement
+            .contains("(attr board_only exclude_from_pos_files allow_soldermask_bridges)"));
+        konnect_sexp::parse_sexp(&prepared.replacement).unwrap();
     }
 
     #[test]
