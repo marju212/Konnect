@@ -202,7 +202,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "schematic": { "type": "string", "description": "Saved root .kicad_sch path" },
                     "board": { "type": "string", "description": "Matching .kicad_pcb path currently open in KiCad" },
                     "dry_run": { "type": "boolean", "description": "Plan without changing the board", "default": true },
-                    "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" }
+                    "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" },
+                    "allow_routed_pad_net_changes": { "type": "boolean", "description": "Reassign a pad whose net changes even when a track or via of its old net touches it, as KiCad's own update does. The copper keeps its old net and each such pad is named in `warnings` (routed_pad_net_changed): re-route or re-net it afterwards. Pass the same value on the dry run and the apply.", "default": false }
                 },
                 "required": ["schematic", "board"]
             }),

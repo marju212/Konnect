@@ -83,6 +83,10 @@ struct DesignComponent {
     value: String,
     footprint_id: String,
     symbol_path: String,
+    /// The schematic path of every unit of the symbol, `symbol_path` first.
+    /// A footprint placed from a symbol of several units holds the path of
+    /// whichever unit KiCad chose, so each of them is this part's identity.
+    unit_paths: Vec<String>,
     dnp: bool,
     pad_nets: BTreeMap<String, String>,
     symbol_fields: SymbolFields,
@@ -443,6 +447,9 @@ pub(crate) async fn handle_update_pcb_from_schematic(
     let schematic = crate::tools::get_path(args, "schematic")?;
     let board = crate::tools::get_path(args, "board")?;
     let dry_run = args["dry_run"].as_bool().unwrap_or(true);
+    let allow_routed_pad_net_changes = args["allow_routed_pad_net_changes"]
+        .as_bool()
+        .unwrap_or(false);
     let expected_revision = args["expected_plan_revision"].as_str().map(str::to_string);
     if !dry_run && expected_revision.is_none() {
         return Ok(CallToolResult::error_kind(
@@ -520,7 +527,12 @@ pub(crate) async fn handle_update_pcb_from_schematic(
         what,
         move |client| {
             let snapshot = snapshot_board(client, &ipc_board)?;
-            let mut plan = plan_sync(&netlist_source, &design, &snapshot.state);
+            let mut plan = plan_sync_with(
+                &netlist_source,
+                &design,
+                &snapshot.state,
+                allow_routed_pad_net_changes,
+            );
             plan.staging = Some(snapshot.staging.clone());
             let (prepared, unprepared) = prepare_additions(&library_board, &plan);
             // Everything that would fail the apply is found here, so `ready`
@@ -538,6 +550,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             }
             restage_additions(&mut plan, &prepared, snapshot.state.bounds);
             refresh_revision_with_staging(&mut plan);
+            let routed_pad_changes = std::mem::take(&mut plan.warnings);
             plan.warnings = match std::fs::read_to_string(&warning_board) {
                 Ok(source) => pad_property_warnings(&source, plan.changes.iter().filter_map(|change| match change {
                     PlannedChange::Update { reference, .. } => Some(reference.as_str()),
@@ -552,6 +565,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
                     None,
                 )],
             };
+            plan.warnings.splice(0..0, routed_pad_changes);
 
             if dry_run || plan.status == PlanStatus::Conflict {
                 let status = match plan.status {
@@ -709,7 +723,22 @@ fn conflict_result(message: String) -> CallToolResult {
     }
 }
 
+#[cfg(test)]
 fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) -> SyncPlan {
+    plan_sync_with(netlist_source, design, board, false)
+}
+
+/// `allow_routed_pad_net_changes`: a pad whose net changes while copper of its
+/// old net touches it is reassigned all the same, as KiCad's own *Update PCB
+/// from Schematic* does, and named in the plan's warnings: the copper keeps
+/// its net until the caller re-routes it. Off, such a pad is a conflict.
+fn plan_sync_with(
+    netlist_source: &str,
+    design: &ExportedDesign,
+    board: &BoardState,
+    allow_routed_pad_net_changes: bool,
+) -> SyncPlan {
+    let mut routed_pad_changes = Vec::new();
     let mut diagnostics = Vec::new();
     let mut zones_to_refill = BTreeSet::new();
     let mut counts = SyncCounts::default();
@@ -869,6 +898,13 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
             .get(component.symbol_path.as_str())
             .copied()
             .or_else(|| {
+                // Another unit of the same symbol is the same part.
+                component
+                    .unit_paths
+                    .iter()
+                    .find_map(|path| board_by_path.get(path.as_str()).copied())
+            })
+            .or_else(|| {
                 board_by_reference
                     .get(component.reference.as_str())
                     .copied()
@@ -1027,7 +1063,7 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
                         || board.routed_nets.contains_key(new_net)
                 }
             };
-            if blocked {
+            if blocked && !allow_routed_pad_net_changes {
                 diagnostics.push(conflict(
                     "routed_pad_net_change",
                     format!(
@@ -1037,13 +1073,34 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
                     Some(&component.reference),
                 ));
             } else {
+                if blocked {
+                    routed_pad_changes.push(conflict(
+                        "routed_pad_net_changed",
+                        format!(
+                            "{} pad {} changes from '{}' to '{}'; the copper that touches it keeps its net and must be re-routed",
+                            component.reference, number, old_net, new_net
+                        ),
+                        Some(&component.reference),
+                    ));
+                }
                 changed_pads += 1;
             }
         }
 
+        // The board keeps the unit it was placed from: a path that names any
+        // unit of the symbol is left as it is.
+        let board_unit_path = footprint
+            .symbol_path
+            .as_deref()
+            .filter(|path| component.unit_paths.iter().any(|unit| unit == path));
+        let holds_identity = board_unit_path.is_some()
+            || footprint.symbol_path.as_deref() == Some(component.symbol_path.as_str());
+        let identity_path = board_unit_path
+            .map(str::to_owned)
+            .unwrap_or_else(|| component.symbol_path.clone());
         let needs_update = footprint.reference != component.reference
             || footprint.value != component.value
-            || footprint.symbol_path.as_deref() != Some(component.symbol_path.as_str())
+            || !holds_identity
             || footprint.dnp != component.dnp
             || component
                 .symbol_fields
@@ -1054,7 +1111,7 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
                 kiid: footprint.kiid.clone(),
                 reference: component.reference.clone(),
                 value: component.value.clone(),
-                symbol_path: component.symbol_path.clone(),
+                symbol_path: identity_path,
                 dnp: component.dnp,
                 pad_nets: component.pad_nets.clone(),
                 symbol_fields: component.symbol_fields.clone(),
@@ -1085,7 +1142,11 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
     } else {
         PlanStatus::Ready
     };
-    let plan_revision = plan_revision(netlist_source, board);
+    let mut plan_revision = plan_revision(netlist_source, board);
+    if allow_routed_pad_net_changes {
+        // A plan made with the allowance is another plan than one without.
+        plan_revision.push_str("-routed");
+    }
     SyncPlan {
         status,
         plan_revision,
@@ -1101,7 +1162,7 @@ fn plan_sync(netlist_source: &str, design: &ExportedDesign, board: &BoardState) 
         unassigned,
         // Set by the handler from the snapshot this plan was made against.
         staging: None,
-        warnings: Vec::new(),
+        warnings: routed_pad_changes,
     }
 }
 
@@ -1368,6 +1429,24 @@ fn parse_exported_netlist(source: &str) -> Result<ExportedDesign> {
             symbol_stamp.trim_matches('/')
         )
         .replace("//", "/");
+        // `(tstamps "a" "b" …)`: one timestamp a unit. KiCad's own update
+        // matches a footprint against every one of them.
+        let unit_paths = component_node
+            .find("tstamps")
+            .map(|stamps| {
+                (1..)
+                    .map_while(|index| stamps.get(index).and_then(SexpNode::as_str))
+                    .map(|stamp| {
+                        format!(
+                            "/{}/{}",
+                            sheet_stamp.trim_matches('/'),
+                            stamp.trim_matches('/')
+                        )
+                        .replace("//", "/")
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let dnp = component_node.find_all("property").iter().any(|property| {
             property.find_str("name") == Some("dnp")
                 || property.get(1).and_then(SexpNode::as_str) == Some("dnp")
@@ -1436,6 +1515,7 @@ fn parse_exported_netlist(source: &str) -> Result<ExportedDesign> {
             value,
             footprint_id,
             symbol_path,
+            unit_paths,
             dnp,
             pad_nets: BTreeMap::new(),
             symbol_fields,
@@ -3604,6 +3684,7 @@ mod tests {
             value: "10k".to_string(),
             footprint_id: "Resistor_SMD:R_0603_1608Metric".to_string(),
             symbol_path: symbol_path.to_string(),
+            unit_paths: vec![symbol_path.to_string()],
             dnp: false,
             pad_nets: BTreeMap::from([
                 ("1".to_string(), "VCC".to_string()),
@@ -3611,6 +3692,39 @@ mod tests {
             ]),
             symbol_fields: SymbolFields::default(),
         }
+    }
+
+    /// A symbol of several units: the netlist lists every unit's timestamp and
+    /// the board holds the path of the unit KiCad placed the footprint from.
+    /// That is the same part, not another symbol wearing its reference.
+    #[test]
+    fn a_footprint_placed_from_another_unit_of_the_symbol_is_the_same_part() {
+        let netlist = r#"
+(export
+  (components
+    (comp (ref "U1") (value "10k") (footprint "Resistor_SMD:R_0603_1608Metric")
+      (sheetpath (names "/") (tstamps "/sheet/")) (tstamps "unit-a" "unit-b")))
+  (nets
+    (net (code "1") (name "BUS") (node (ref "U1") (pin "1")))
+    (net (code "2") (name "GND") (node (ref "U1") (pin "2")))))
+"#;
+        let design = parse_exported_netlist(netlist).unwrap();
+        assert_eq!(
+            design.components[0].unit_paths,
+            vec!["/sheet/unit-a".to_string(), "/sheet/unit-b".to_string()]
+        );
+        let footprint = BoardFootprint {
+            value: "10k".to_string(),
+            ..board_resistor("U1", Some("/sheet/unit-b"))
+        };
+        let plan = plan_sync(netlist, &design, &board_with(vec![footprint]));
+
+        assert_eq!(plan.status, PlanStatus::Ready, "{:?}", plan.diagnostics);
+        assert_eq!(plan.counts.updated.planned, 1, "pad 1 moves to BUS");
+        let PlannedChange::Update { symbol_path, .. } = &plan.changes[0] else {
+            panic!("an update, not an add: {:?}", plan.changes[0]);
+        };
+        assert_eq!(symbol_path, "/sheet/unit-b", "the board keeps its unit");
     }
 
     fn board_resistor(reference: &str, symbol_path: Option<&str>) -> BoardFootprint {
@@ -4136,6 +4250,48 @@ mod tests {
             zone_net_unknown: false,
         });
         plan_sync("netlist", &design, &board)
+    }
+
+    /// With the caller's allowance a pad that routed copper touches is
+    /// reassigned all the same and named in the warnings, as KiCad's own
+    /// update does; without it the same board is a conflict.
+    #[test]
+    fn a_routed_pad_changes_net_when_the_caller_allows_it() {
+        let design = ExportedDesign {
+            components: vec![DesignComponent {
+                pad_nets: BTreeMap::from([
+                    ("1".to_string(), "BUS".to_string()),
+                    ("2".to_string(), "GND".to_string()),
+                ]),
+                ..resistor("R1", "/sheet/existing")
+            }],
+            skipped: Vec::new(),
+            unassigned: Vec::new(),
+        };
+        let mut board = board_with(vec![board_resistor("R1", Some("/sheet/existing"))]);
+        // No copper geometry is known, only that VCC is routed: the pad counts as touched.
+        board.routed_nets = BTreeMap::from([("VCC".to_string(), 1)]);
+
+        let refused = plan_sync_with("netlist", &design, &board, false);
+        assert_eq!(refused.status, PlanStatus::Conflict);
+        assert!(refused
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "routed_pad_net_change"));
+
+        let allowed = plan_sync_with("netlist", &design, &board, true);
+        assert_eq!(
+            allowed.status,
+            PlanStatus::Ready,
+            "{:?}",
+            allowed.diagnostics
+        );
+        assert_eq!(allowed.counts.updated.planned, 1);
+        assert!(allowed
+            .warnings
+            .iter()
+            .any(|w| w.code == "routed_pad_net_changed"));
+        assert_ne!(allowed.plan_revision, refused.plan_revision);
     }
 
     #[test]
