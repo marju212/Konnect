@@ -143,13 +143,19 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "delete_schematic_net_label",
-            "Delete a net label by net name and position.",
+            "Delete a net label by net name and position. When labels of different kinds share the name and \
+             the position (a plain label and a hierarchical label on one wire end, say), label_type names the one to delete.",
             json!({
                 "type": "object",
                 "properties": {
                     "schematic": { "type": "string" },
                     "net": { "type": "string" },
-                    "x": { "type": "number" }, "y": { "type": "number" }
+                    "x": { "type": "number" }, "y": { "type": "number" },
+                    "label_type": {
+                        "type": "string",
+                        "enum": ["net_label", "global_label", "hierarchical_label"],
+                        "description": "Only a label of this kind is deleted ('net_label' is the plain label). Needed when labels of several kinds share the name and the position."
+                    }
                 },
                 "required": ["schematic", "net", "x", "y"]
             }),
@@ -1774,9 +1780,24 @@ async fn handle_delete_net_label(
     // Exact position match. Deleting the *nearest* label instead would silently
     // remove a same-named label elsewhere on the sheet — same-named labels are
     // how KiCAD joins nets, so they are the normal case, not an edge case.
+    // label_type narrows the match to one kind: a plain label and a hierarchical
+    // label of the same name often share a wire end.
+    let kind_filter: Option<&str> = match opt_str(args, "label_type") {
+        None => None,
+        Some("net_label") | Some("label") => Some("label"),
+        Some("global_label") => Some("global_label"),
+        Some("hierarchical_label") => Some("hierarchical_label"),
+        Some(other) => {
+            return Ok(CallToolResult::error(format!(
+                "label_type '{}' is not one of net_label, global_label, hierarchical_label",
+                other
+            )));
+        }
+    };
     let matched: Vec<&&LabelBlock> = named
         .iter()
         .filter(|l| same_point(l.x, target_x) && same_point(l.y, target_y))
+        .filter(|l| kind_filter.is_none_or(|k| l.kind == k))
         .collect();
 
     let label = match matched.as_slice() {
@@ -1798,12 +1819,17 @@ async fn handle_delete_net_label(
         }
         _ => {
             return Ok(CallToolResult::error(format!(
-                "{} labels named '{}' share position ({}, {}) — delete by uuid is not \
-                 supported yet; remove the duplicates in eeschema",
+                "{} labels named '{}' share position ({}, {}) ({}) — name the one to delete \
+                 with label_type; two labels of one kind at one point are removed in eeschema",
                 matched.len(),
                 net,
                 target_x,
-                target_y
+                target_y,
+                matched
+                    .iter()
+                    .map(|l| l.kind)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )));
         }
     };
@@ -3543,6 +3569,63 @@ mod label_tests {
     }
 
     const TWO_PLAIN: &str = "  (label \"VCC\"\n    (at 100 100 0)\n    (uuid \"11111111-1111-1111-1111-111111111111\")\n  )\n  (label \"VCC\"\n    (at 200 100 0)\n    (uuid \"22222222-2222-2222-2222-222222222222\")\n  )";
+
+    const PLAIN_AND_HIER_AT_ONE_POINT: &str = "  (label \"+12V\"\n    (at 132.08 265.43 0)\n    (uuid \"55555555-5555-5555-5555-555555555555\")\n  )\n  (hierarchical_label \"+12V\"\n    (shape input)\n    (at 132.08 265.43 90)\n    (uuid \"66666666-6666-6666-6666-666666666666\")\n  )";
+
+    #[tokio::test]
+    async fn label_type_picks_one_of_two_labels_at_one_point() {
+        let (_d, path) = sch_with(PLAIN_AND_HIER_AT_ONE_POINT);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let ambiguous = delete(&path, "+12V", 132.08, 265.43).await;
+        assert!(
+            ambiguous.is_error,
+            "two labels at one point need label_type"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        let result = handle_delete_net_label(
+            &json!({ "schematic": path.display().to_string(), "net": "+12V", "x": 132.08, "y": 265.43,
+                     "label_type": "hierarchical_label" }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{:?}", result.content);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !after.contains("(hierarchical_label \"+12V\""),
+            "the hierarchical label must be gone"
+        );
+        assert!(
+            after.contains("(label \"+12V\""),
+            "the plain label must survive"
+        );
+
+        let result = handle_delete_net_label(
+            &json!({ "schematic": path.display().to_string(), "net": "+12V", "x": 132.08, "y": 265.43,
+                     "label_type": "net_label" }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(!result.is_error, "{:?}", result.content);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("+12V"));
+    }
+
+    #[tokio::test]
+    async fn label_type_of_a_kind_not_there_deletes_nothing() {
+        let (_d, path) = sch_with(PLAIN_AND_HIER_AT_ONE_POINT);
+        let before = std::fs::read_to_string(&path).unwrap();
+        let result = handle_delete_net_label(
+            &json!({ "schematic": path.display().to_string(), "net": "+12V", "x": 132.08, "y": 265.43,
+                     "label_type": "global_label" }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_error);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+    }
 
     #[tokio::test]
     async fn deletes_the_plain_label_the_add_tool_writes() {
