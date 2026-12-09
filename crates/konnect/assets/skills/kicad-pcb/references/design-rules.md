@@ -24,7 +24,8 @@ and every applicable requirement has a project rule or explicit review check.
 
 Use `set_design_rules` for board-wide minima and `get_design_rules` to read back
 what was stored. Use `create_netclass` for electrical groups and
-`assign_net_to_class` for exact net membership. Use `set_predefined_sizes` for
+`assign_net_to_class` for exact net membership (`remove: true` deletes an entry
+for a net the board no longer has). Use `set_predefined_sizes` for
 the accepted trace/via palette.
 
 The project netclasses are the source of truth for routing widths, clearances, and

@@ -340,15 +340,17 @@ pub fn tools() -> Vec<ToolDef> {
             "assign_net_to_class",
             "Assign a net to an existing netclass, as a netclass_patterns entry in \
              the sibling .kicad_pro. The class must already exist (create_netclass). \
-             Reassigning moves the net's entry to the new class. Refuses while KiCad \
-             holds the board open, because KiCad's next save rewrites the project \
-             file from its own copy.",
+             Reassigning moves the net's entry to the new class; remove=true deletes \
+             the entry instead (a stale one for a net the board no longer has), only \
+             when it is in the class named. Refuses while KiCad holds the board open, \
+             because KiCad's next save rewrites the project file from its own copy.",
             json!({
                 "type": "object",
                 "properties": {
                     "board":     { "type": "string", "description": "Path to .kicad_pcb file; the sibling .kicad_pro is edited" },
-                    "net_name":  { "type": "string", "description": "Net name to assign" },
-                    "netclass":  { "type": "string", "description": "Netclass name to assign the net to" }
+                    "net_name":  { "type": "string", "description": "Net name to assign (with remove: the entry's exact pattern)" },
+                    "netclass":  { "type": "string", "description": "Netclass name to assign the net to (with remove: the class the entry must be in)" },
+                    "remove":    { "type": "boolean", "default": false, "description": "Delete the entry whose pattern is exactly net_name instead of assigning; the net then takes its settings from any other pattern that matches it, or the Default" }
                 },
                 "required": ["board", "net_name", "netclass"]
             }),
@@ -2149,6 +2151,40 @@ async fn handle_assign_net_to_class(
         Err(refusal) => return Ok(refusal),
     };
 
+    // Removal is guarded by the class the entry is in, not by the class list:
+    // a stale entry may name a class that is gone.
+    if args["remove"].as_bool().unwrap_or(false) {
+        let patterns = settings["net_settings"]["netclass_patterns"].as_array_mut();
+        let Some(index) = patterns
+            .as_ref()
+            .and_then(|p| p.iter().position(|e| e["pattern"] == json!(net_name)))
+        else {
+            return Ok(CallToolResult::error(format!(
+                "No netclass_patterns entry for '{}' in {}; nothing removed.",
+                net_name,
+                pro.display()
+            )));
+        };
+        let patterns = patterns.expect("found above");
+        if patterns[index]["netclass"] != json!(netclass) {
+            return Ok(CallToolResult::error(format!(
+                "'{}' is assigned to '{}', not '{}', in {}; nothing removed.",
+                net_name,
+                patterns[index]["netclass"].as_str().unwrap_or("?"),
+                netclass,
+                pro.display()
+            )));
+        }
+        patterns.remove(index);
+        save_project_settings(&pro, &settings)?;
+        return Ok(CallToolResult::json(&json!({
+            "removed": true,
+            "net_name": net_name,
+            "netclass": netclass,
+            "file": pro.display().to_string()
+        })));
+    }
+
     // The class must exist — a pattern naming an unknown class silently does
     // nothing in KiCad, which is exactly the failure shape #190 removed.
     let known: Vec<String> = settings["net_settings"]["classes"]
@@ -2669,6 +2705,15 @@ mod netclass_tests {
         .unwrap()
     }
 
+    async fn unassign(board: &std::path::Path, net: &str, class: &str) -> CallToolResult {
+        handle_assign_net_to_class(
+            &json!({ "board": board.to_str().unwrap(), "net_name": net, "netclass": class, "remove": true }),
+            &test_ctx(),
+        )
+        .await
+        .unwrap()
+    }
+
     /// The board file is data KiCad refuses if a netclass node lands in it;
     /// the class must go into the project file and the board must not change
     /// by a single byte.
@@ -2979,6 +3024,59 @@ mod netclass_tests {
         assert_eq!(hv["track_width"], json!(0.25), "{hv}");
         assert_eq!(hv["via_drill"], json!(0.4), "{hv}");
         assert_eq!(hv["via_diameter"], json!(0.8), "{hv}");
+    }
+
+    /// remove=true deletes the one entry, and only from the class named: a
+    /// wrong class or a missing entry is refused and leaves the file alone.
+    /// An entry naming a class that no longer exists can still be removed.
+    #[tokio::test]
+    async fn assign_net_with_remove_deletes_the_entry_of_the_named_class_only() {
+        let (_dir, board) = fixture(true);
+        create(&board, json!({ "name": "HV" })).await;
+        assign(&board, "GND", "HV").await;
+        assign(&board, "VCC", "HV").await;
+        let pro_path = board.with_extension("kicad_pro");
+
+        let before = std::fs::read(&pro_path).unwrap();
+        let wrong = unassign(&board, "GND", "Default").await;
+        assert!(wrong.is_error, "{}", text_of(&wrong));
+        assert!(
+            text_of(&wrong).contains("is assigned to 'HV'"),
+            "{}",
+            text_of(&wrong)
+        );
+        let missing = unassign(&board, "NOPE", "HV").await;
+        assert!(missing.is_error, "{}", text_of(&missing));
+        assert_eq!(std::fs::read(&pro_path).unwrap(), before);
+
+        let removed = unassign(&board, "GND", "HV").await;
+        assert!(!removed.is_error, "{}", text_of(&removed));
+        let body: serde_json::Value = serde_json::from_str(&text_of(&removed)).unwrap();
+        assert_eq!(body["removed"], json!(true), "{body}");
+        let pro = project_json(&board);
+        let patterns = pro["net_settings"]["netclass_patterns"].as_array().unwrap();
+        assert_eq!(patterns.len(), 1);
+        assert_eq!(patterns[0]["pattern"], json!("VCC"));
+
+        // A stale entry whose class is gone.
+        let mut pro = project_json(&board);
+        pro["net_settings"]["netclass_patterns"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "netclass": "Gone", "pattern": "OLD" }));
+        std::fs::write(&pro_path, serde_json::to_string_pretty(&pro).unwrap()).unwrap();
+        let stale = unassign(&board, "OLD", "Gone").await;
+        assert!(!stale.is_error, "{}", text_of(&stale));
+        let pro = project_json(&board);
+        assert_eq!(
+            pro["net_settings"]["netclass_patterns"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), BOARD);
     }
 
     /// Membership is a netclass_patterns entry keyed by the exact net name.
