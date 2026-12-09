@@ -2326,7 +2326,8 @@ fn via_protection_request(
             "plugging_front" => &mut request.plugging_front,
             "plugging_back" => &mut request.plugging_back,
             "filling" => &mut request.filling,
-            _ => &mut request.capping,
+            "capping" => &mut request.capping,
+            other => unreachable!("{other} is not one of FIELDS"),
         };
         *slot = Some(value);
     }
