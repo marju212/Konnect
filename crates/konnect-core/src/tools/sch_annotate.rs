@@ -11,6 +11,13 @@
 //!   asks for it, in which case the first in ascending X keeps the number and
 //!   the rest get the first free one, which is what eeschema's "Reset existing
 //!   annotations" produced on the fixture;
+//! - a single-unit symbol's designator that another sheet of the project
+//!   already uses is a duplicate too: reported, and with `resolve_duplicates`
+//!   this sheet's copy gets the first free number while the other sheet keeps
+//!   its own (sheets drawn one by one each number their power symbols from
+//!   `#PWR01`, and eeschema then refuses to update the board from them). A
+//!   multi-unit part is left alone, since its units may sit on several sheets
+//!   under one designator;
 //! - a designator lives in two places, `(property "Reference" …)` and the
 //!   `(instances …)` block, and both are written, as eeschema writes both;
 //! - a `#`-prefixed designator is spelled the way eeschema spells it,
@@ -292,6 +299,9 @@ pub(crate) struct AnnotationPlan {
 
 const REASON_DUPLICATE: &str = "duplicate designator in this project; set resolve_duplicates \
                                 to keep the first in ascending X and renumber the rest";
+const REASON_ON_ANOTHER_SHEET: &str = "another sheet of this project already uses this \
+                                       designator; set resolve_duplicates to renumber this \
+                                       sheet's and leave the other sheet's as it is";
 const REASON_AMBIGUOUS: &str = "shared by different library symbols, at least one of them \
                                 multi-unit; whether these are separate parts or units of one \
                                 package is not proven, so nothing is renumbered";
@@ -489,12 +499,29 @@ pub(crate) fn plan_annotation_reserving(
     let mut allocations: Vec<Allocation> = Vec::new();
 
     for (reference, members) in &groups {
-        if members.len() < 2 {
+        // Only single-unit symbols: the units of one multi-unit package may
+        // sit on several sheets under one designator, and the other sheets'
+        // units are not seen here.
+        let designator = parse_designator(reference);
+        let single_unit = members
+            .iter()
+            .all(|&(si, _)| symbols[si].unit_count == Some(1));
+        let on_another_sheet = single_unit
+            && designator.number.is_some_and(|n| {
+                reserved
+                    .get(&designator.prefix)
+                    .is_some_and(|s| s.contains(&n))
+            });
+        if members.len() < 2 && !on_another_sheet {
             continue;
         }
         let placed: Vec<&PlacedSymbol> = members.iter().map(|&(si, _)| &symbols[si]).collect();
-        let identity = package_identity(&placed);
-        if identity == Identity::OnePackage {
+        let identity = if members.len() < 2 {
+            Identity::OnePackage
+        } else {
+            package_identity(&placed)
+        };
+        if identity == Identity::OnePackage && !on_another_sheet {
             continue;
         }
         let mut ordered = members.clone();
@@ -523,19 +550,30 @@ pub(crate) fn plan_annotation_reserving(
                 uuids,
                 reason: reason.to_string(),
             }),
-            Identity::SeparateParts if resolve_duplicates => {
-                for (si, pi) in ordered.into_iter().skip(1) {
-                    allocations.push((symbols[si].paths[pi].path.clone(), si, vec![(si, pi)]));
-                }
-            }
-            Identity::SeparateParts => plan.unresolved.push(Unresolved {
+            _ if !resolve_duplicates => plan.unresolved.push(Unresolved {
                 reference: reference.to_string(),
                 project: project.to_string(),
                 paths,
                 uuids,
-                reason: REASON_DUPLICATE.to_string(),
+                reason: if on_another_sheet {
+                    REASON_ON_ANOTHER_SHEET
+                } else {
+                    REASON_DUPLICATE
+                }
+                .to_string(),
             }),
-            Identity::OnePackage => unreachable!("handled above"),
+            // Another sheet owns the number: the package moves as one.
+            Identity::OnePackage => {
+                let (si, pi) = ordered[0];
+                allocations.push((symbols[si].paths[pi].path.clone(), si, ordered));
+            }
+            // The first keeps the number unless another sheet owns it.
+            Identity::SeparateParts => {
+                let keep = usize::from(!on_another_sheet);
+                for (si, pi) in ordered.into_iter().skip(keep) {
+                    allocations.push((symbols[si].paths[pi].path.clone(), si, vec![(si, pi)]));
+                }
+            }
         }
     }
 
@@ -1012,7 +1050,10 @@ fn retry_for(plan: &AnnotationPlan, resolve_duplicates: bool) -> Option<Value> {
     if plan.unresolved.is_empty() {
         return None;
     }
-    let only_resolvable = plan.unresolved.iter().all(|u| u.reason == REASON_DUPLICATE);
+    let only_resolvable = plan
+        .unresolved
+        .iter()
+        .all(|u| u.reason == REASON_DUPLICATE || u.reason == REASON_ON_ANOTHER_SHEET);
     if only_resolvable && !resolve_duplicates {
         Some(json!({
             "safe": true,
@@ -1550,6 +1591,43 @@ mod tests {
             );
             assert!(property.starts_with('C') && !property.ends_with('?'));
         }
+    }
+
+    /// Numbers another sheet uses: a single-unit symbol (R1, #PWR01) gives its
+    /// copy up; the units of a multi-unit part (U1) are never touched, since
+    /// the other sheet may hold more units of the same package.
+    #[test]
+    fn only_single_unit_designators_give_way_to_another_sheet() {
+        let symbols = symbols_of(MULTI_UNIT);
+        let project = sole_project(&symbols);
+        let mut reserved = Reserved::new();
+        for (prefix, number) in [("U", 1), ("R", 1), ("#PWR", 1)] {
+            reserved
+                .entry(prefix.to_string())
+                .or_default()
+                .insert(number);
+        }
+
+        let reported = plan_annotation_reserving(&symbols, &project, &reserved, false);
+        let unresolved: BTreeSet<&str> = reported
+            .unresolved
+            .iter()
+            .filter(|u| u.reason == REASON_ON_ANOTHER_SHEET)
+            .map(|u| u.reference.as_str())
+            .collect();
+        assert_eq!(unresolved, BTreeSet::from(["#PWR01", "R1"]), "{reported:?}");
+        assert!(reported.assignments.is_empty(), "{reported:?}");
+
+        let resolved = plan_annotation_reserving(&symbols, &project, &reserved, true);
+        let moved: BTreeMap<&str, &str> = resolved
+            .assignments
+            .iter()
+            .map(|a| (a.from.as_str(), a.to.as_str()))
+            .collect();
+        assert_eq!(moved.len(), 2, "{resolved:?}");
+        assert_eq!(moved["R1"], "R5", "the first R number nobody uses");
+        assert!(!moved.contains_key("U1"), "{resolved:?}");
+        assert!(resolved.unresolved.is_empty(), "{resolved:?}");
     }
 
     #[test]
@@ -2152,6 +2230,95 @@ mod tests {
             named["outside_project"].as_array().map(Vec::len),
             Some(4),
             "1k, 3k and the two C? belong to adj only: {named}"
+        );
+    }
+
+    /// A designator the root sheet already owns, given to a child sheet's
+    /// resistor: reported without resolve_duplicates (nothing written), and
+    /// with it the child's copies are renumbered to numbers the root does not
+    /// own while the root keeps its own.
+    #[test]
+    fn a_designator_another_sheet_owns_is_a_duplicate_this_sheet_gives_up() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("multichannel_mixer.kicad_pro"),
+            include_str!("../../tests/fixtures/multichannel_mixer.kicad_pro"),
+        )
+        .unwrap();
+        let root = dir.path().join("multichannel_mixer.kicad_sch");
+        std::fs::write(
+            &root,
+            include_str!("../../tests/fixtures/multichannel_mixer.kicad_sch"),
+        )
+        .unwrap();
+        let root_before = std::fs::read(&root).unwrap();
+        let symbols = symbols_of(REUSED_SHEET);
+        let resistor = symbols
+            .iter()
+            .find(|s| s.property_reference.starts_with('R'))
+            .unwrap();
+        let child = dir.path().join("channel_strip.kicad_sch");
+        std::fs::write(
+            &child,
+            set_every_reference(REUSED_SHEET, &resistor.uuid, "R1"),
+        )
+        .unwrap();
+        let child_before = std::fs::read(&child).unwrap();
+
+        let reported = response_json(&annotate_file(&child, AnnotateOptions::default()));
+        let reasons: Vec<&str> = reported["unresolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u["reason"].as_str().unwrap())
+            .collect();
+        assert!(reasons.contains(&REASON_ON_ANOTHER_SHEET), "{reported}");
+        assert_eq!(
+            std::fs::read(&child).unwrap(),
+            child_before,
+            "nothing written"
+        );
+
+        let resolved = response_json(&annotate_file(
+            &child,
+            AnnotateOptions {
+                resolve_duplicates: true,
+                ..AnnotateOptions::default()
+            },
+        ));
+        let assigned: Vec<(String, String)> = resolved["assigned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["from"].as_str().unwrap().to_string(),
+                    a["to"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let from_r1: Vec<&String> = assigned
+            .iter()
+            .filter(|(from, _)| from == "R1")
+            .map(|(_, to)| to)
+            .collect();
+        assert!(!from_r1.is_empty(), "{resolved}");
+        let root_numbers: BTreeSet<String> = symbols_of(include_str!(
+            "../../tests/fixtures/multichannel_mixer.kicad_sch"
+        ))
+        .iter()
+        .flat_map(|s| s.paths.iter().map(|p| p.reference.clone()))
+        .collect();
+        assert!(
+            from_r1.iter().all(|to| !root_numbers.contains(*to)),
+            "none keeps or takes a number the root owns: {from_r1:?}"
+        );
+        let unique: BTreeSet<&&String> = from_r1.iter().collect();
+        assert_eq!(unique.len(), from_r1.len(), "each copy its own number");
+        assert_eq!(
+            std::fs::read(&root).unwrap(),
+            root_before,
+            "the root is untouched"
         );
     }
 

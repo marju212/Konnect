@@ -247,8 +247,11 @@ pub fn tools() -> Vec<ToolDef> {
              default, or 'project' — and never touches another project's. Writes both the \
              Reference property and the instances block, then reads the file back; every count \
              in the response comes from that readback. Numbers used on the project's other \
-             sheets are reserved through its sheet tree ('other_sheets_consulted'); duplicates \
-             already spread across sheets are not detected here. Konnect's own implementation \
+             sheets are reserved through its sheet tree ('other_sheets_consulted'), and a \
+             single-unit symbol's designator one of them already uses is a duplicate (a multi-unit part's units may span sheets and are left alone): reported, and with \
+             resolve_duplicates this sheet's copy is renumbered while the other sheet keeps its \
+             own (sheets drawn one by one that each number their power symbols from #PWR01). \
+             Annotate each sheet that should give way. Konnect's own implementation \
              — kicad-cli has no annotate command. dry_run returns the plan without writing.",
             json!({
                 "type": "object",
@@ -256,7 +259,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "schematic": { "type": "string", "description": "Path to the .kicad_sch file" },
                     "resolve_duplicates": {
                         "type": "boolean",
-                        "description": "Renumber separate single-unit parts that share a designator in the project: the first in ascending X keeps it, the rest get the first free number. Default false: duplicates are reported, not changed. A shared designator that could be the units of one multi-unit package is never renumbered either way.",
+                        "description": "Renumber separate single-unit parts that share a designator in the project: the first in ascending X keeps it, the rest get the first free number; a designator another sheet of the project uses is given up by this sheet. Default false: duplicates are reported, not changed. A shared designator that could be the units of one multi-unit package is never renumbered either way.",
                         "default": false
                     },
                     "dry_run": {
