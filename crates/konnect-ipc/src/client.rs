@@ -3060,6 +3060,77 @@ impl KiCadIpcClient {
         Ok(Some(track))
     }
 
+    /// Set the IPC-4761 protection of vias on the board `document`: every via,
+    /// or those whose ids are in `ids`, or those on the nets in `nets` (both
+    /// may be given; a via must then match both). The vias go to KiCad in one
+    /// `UpdateItems` (one undo step), each as KiCad sent it with only the
+    /// requested fields changed. An id that names no via is refused before
+    /// anything is sent. Returns the edited vias as KiCad reports them when
+    /// they are read again afterwards, not as requested.
+    pub fn set_via_protection_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        ids: &BTreeSet<String>,
+        nets: &BTreeSet<String>,
+        request: &crate::via_protection::ViaProtectionRequest,
+    ) -> Result<Vec<crate::via_protection::IpcViaProtection>> {
+        if request.is_empty() {
+            anyhow::bail!("no protection field was named; nothing was changed");
+        }
+        let vias = |document| -> Result<Vec<kiapi::board::types::Via>> {
+            Ok(self
+                .get_items_in(document, kiapi::common::types::KiCadObjectType::KotPcbVia)?
+                .iter()
+                .filter_map(|item| {
+                    decode_as::<kiapi::board::types::Via>(item, "kiapi.board.types.Via")
+                })
+                .collect())
+        };
+        let id_of = |via: &kiapi::board::types::Via| {
+            via.id
+                .as_ref()
+                .map(|id| id.value.clone())
+                .unwrap_or_default()
+        };
+        let all = vias(document.clone())?;
+        let known: BTreeSet<String> = all.iter().map(id_of).collect();
+        let missing: Vec<&String> = ids.iter().filter(|id| !known.contains(*id)).collect();
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "no via on the board has the id(s) {:?}; nothing was changed",
+                missing
+            );
+        }
+        let mut chosen = Vec::new();
+        for mut via in all {
+            let net = via.net.as_ref().map(|n| n.name.as_str()).unwrap_or("");
+            if (!ids.is_empty() && !ids.contains(&id_of(&via)))
+                || (!nets.is_empty() && !nets.contains(net))
+            {
+                continue;
+            }
+            crate::via_protection::apply(&mut via, request)?;
+            chosen.push(via);
+        }
+        if chosen.is_empty() {
+            anyhow::bail!("no via matches the ids and nets given; nothing was changed");
+        }
+        let wanted: BTreeSet<String> = chosen.iter().map(id_of).collect();
+        self.update_items_in(
+            document.clone(),
+            chosen
+                .iter()
+                .map(|via| pack_any(via, "kiapi.board.types.Via"))
+                .collect(),
+        )?;
+        Ok(vias(document)
+            .context("the vias were sent to KiCad but could not be read back")?
+            .iter()
+            .filter(|via| wanted.contains(&id_of(via)))
+            .map(crate::via_protection::read)
+            .collect())
+    }
+
     /// Delete one via by UUID, then read the vias back to prove it is gone.
     /// Returns `Ok(None)` without deleting anything when the UUID is not a
     /// via on the requested board.

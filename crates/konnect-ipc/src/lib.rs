@@ -9,6 +9,7 @@ pub mod footprint_text;
 pub mod socket;
 pub mod transform;
 pub mod types;
+pub mod via_protection;
 
 pub use client::{
     is_transport_unreachable, unreachable_reason, ApiStatusError, BoardTargetError,

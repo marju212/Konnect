@@ -357,6 +357,38 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_assign_net_to_class(args, ctx).await }
         ),
         tool!(
+            "set_via_protection",
+            "Set the IPC-4761 protection of vias on the board KiCad holds open: tenting \
+             (solder mask over the via) per side, covering and plugging per side, and \
+             filling and capping of the hole. Each field is yes, no, or rules (the \
+             board's default); a field left out is not changed, so a via can be filled, \
+             capped and still tented (KiCad's own type VII in Edit Track & Via \
+             Properties also opens the mask over every via). Applies to every via, or \
+             to those whose ids are in 'ids' and/or on the nets in 'nets'. One \
+             UpdateItems, one KiCad undo step; the answer counts each field's settings \
+             as KiCad reports them when the vias are read back. Save with save_project \
+             afterwards. Requires KiCAD running with the board open.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board":          { "type": "string", "description": "Path to the .kicad_pcb file open in KiCad" },
+                    "tenting_front":  { "type": "string", "enum": ["yes", "no", "rules"], "description": "Solder mask over the via on the front: yes (tented), no (opened), rules (the board's default)" },
+                    "tenting_back":   { "type": "string", "enum": ["yes", "no", "rules"], "description": "Solder mask over the via on the back" },
+                    "covering_front": { "type": "string", "enum": ["yes", "no", "rules"], "description": "IPC-4761 covering on the front" },
+                    "covering_back":  { "type": "string", "enum": ["yes", "no", "rules"], "description": "IPC-4761 covering on the back" },
+                    "plugging_front": { "type": "string", "enum": ["yes", "no", "rules"], "description": "IPC-4761 plugging from the front" },
+                    "plugging_back":  { "type": "string", "enum": ["yes", "no", "rules"], "description": "IPC-4761 plugging from the back" },
+                    "filling":        { "type": "string", "enum": ["yes", "no", "rules"], "description": "The hole filled" },
+                    "capping":        { "type": "string", "enum": ["yes", "no", "rules"], "description": "The filled hole plated over" },
+                    "ids":  { "type": "array", "items": { "type": "string" }, "description": "Only the vias with these ids (optional)" },
+                    "nets": { "type": "array", "items": { "type": "string" }, "description": "Only the vias on these nets (optional)" }
+                },
+                "required": ["board"]
+            }),
+            |args, ctx| async move { handle_set_via_protection(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        tool!(
             "route_differential_pair",
             "Route a differential pair (two parallel traces with a specified gap).",
             json!({
@@ -2261,6 +2293,141 @@ async fn handle_assign_net_to_class(
     })))
 }
 
+fn via_protection_argument(field: &str, reason: &str) -> CallToolResult {
+    CallToolResult::error_kind(
+        crate::mcp::error::ToolErrorKind::InvalidArgument {
+            field: field.to_string(),
+            reason: reason.to_string(),
+        },
+        format!("Argument '{field}' is invalid: {reason}"),
+    )
+}
+
+fn via_protection_request(
+    args: &serde_json::Value,
+) -> Result<konnect_ipc::via_protection::ViaProtectionRequest, CallToolResult> {
+    use konnect_ipc::via_protection::{Protection, ViaProtectionRequest, FIELDS};
+    let mut request = ViaProtectionRequest::default();
+    for field in FIELDS {
+        let Some(value) = args.get(field) else {
+            continue;
+        };
+        let Some(value) = value.as_str().and_then(Protection::parse) else {
+            return Err(via_protection_argument(
+                field,
+                "must be 'yes', 'no' or 'rules'",
+            ));
+        };
+        let slot = match field {
+            "tenting_front" => &mut request.tenting_front,
+            "tenting_back" => &mut request.tenting_back,
+            "covering_front" => &mut request.covering_front,
+            "covering_back" => &mut request.covering_back,
+            "plugging_front" => &mut request.plugging_front,
+            "plugging_back" => &mut request.plugging_back,
+            "filling" => &mut request.filling,
+            _ => &mut request.capping,
+        };
+        *slot = Some(value);
+    }
+    if request.is_empty() {
+        return Err(via_protection_argument(
+            "tenting_front",
+            &format!("name at least one of {}", FIELDS.join(", ")),
+        ));
+    }
+    Ok(request)
+}
+
+fn via_selection(
+    args: &serde_json::Value,
+    field: &str,
+) -> Result<std::collections::BTreeSet<String>, CallToolResult> {
+    let Some(value) = args.get(field) else {
+        return Ok(Default::default());
+    };
+    let Some(values) = value.as_array() else {
+        return Err(via_protection_argument(
+            field,
+            "must be an array of strings",
+        ));
+    };
+    values
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(String::from)
+                .ok_or_else(|| via_protection_argument(field, "must be an array of strings"))
+        })
+        .collect()
+}
+
+async fn handle_set_via_protection(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let request = match via_protection_request(args) {
+        Ok(r) => r,
+        Err(e) => return Ok(e),
+    };
+    let ids = match via_selection(args, "ids") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let nets = match via_selection(args, "nets") {
+        Ok(v) => v,
+        Err(e) => return Ok(e),
+    };
+    let sent = request.clone();
+    let outcome = ipc!(ctx, args, |c, document| {
+        Ok(c.set_via_protection_in(document, &ids, &nets, &sent)
+            .map_err(|e| format!("{e:#}")))
+    });
+    let after = match outcome {
+        Ok(after) => after,
+        Err(message) => return Ok(CallToolResult::error(message)),
+    };
+
+    // KiCad's readback, not the request, decides whether the edit took.
+    let mut readback: BTreeMap<&str, BTreeMap<String, usize>> = BTreeMap::new();
+    for via in &after {
+        for (field, value) in via.fields() {
+            *readback
+                .entry(field)
+                .or_default()
+                .entry(value.to_string())
+                .or_default() += 1;
+        }
+    }
+    let requested: BTreeMap<&str, &str> = request
+        .fields()
+        .into_iter()
+        .filter_map(|(field, value)| value.map(|v| (field, v.as_str())))
+        .collect();
+    let unmet: Vec<&str> = after
+        .iter()
+        .filter(|via| !request.is_met_by(via))
+        .map(|via| via.id.as_str())
+        .collect();
+    let body = json!({
+        "vias": after.len(),
+        "requested": requested,
+        "readback": readback,
+        "saved": false,
+        "next": "save_project to write the board file",
+    });
+    if after.is_empty() || !unmet.is_empty() {
+        return Ok(CallToolResult::error(format!(
+            "KiCad accepted the edit, but reading the vias back does not show the requested \
+             protection on {} via(s) (first: {:?}); inspect the board before retrying. Readback: {}",
+            unmet.len(),
+            unmet.iter().take(5).collect::<Vec<_>>(),
+            body
+        )));
+    }
+    Ok(CallToolResult::json(&body))
+}
+
 async fn handle_route_diff_pair(
     args: &serde_json::Value,
     ctx: &ToolContext,
@@ -3033,6 +3200,29 @@ mod netclass_tests {
         assert_eq!(hv["track_width"], json!(0.25), "{hv}");
         assert_eq!(hv["via_drill"], json!(0.4), "{hv}");
         assert_eq!(hv["via_diameter"], json!(0.8), "{hv}");
+    }
+
+    /// set_via_protection reads yes, no and rules, refuses anything else and an
+    /// empty request before KiCad is asked, and takes ids and nets as lists.
+    #[test]
+    fn via_protection_arguments_are_read_and_checked() {
+        use konnect_ipc::via_protection::Protection;
+        let request = via_protection_request(
+            &json!({ "tenting_front": "rules", "tenting_back": "yes", "filling": "yes", "capping": "no" }),
+        )
+        .unwrap();
+        assert_eq!(request.tenting_front, Some(Protection::Rules));
+        assert_eq!(request.tenting_back, Some(Protection::Yes));
+        assert_eq!(request.filling, Some(Protection::Yes));
+        assert_eq!(request.capping, Some(Protection::No));
+        assert_eq!(request.covering_front, None);
+        assert!(via_protection_request(&json!({ "filling": "maybe" })).is_err());
+        assert!(via_protection_request(&json!({ "filling": true })).is_err());
+        assert!(via_protection_request(&json!({ "board": "x.kicad_pcb" })).is_err());
+        let nets = via_selection(&json!({ "nets": ["GND", "+3V3"] }), "nets").unwrap();
+        assert_eq!(nets.len(), 2);
+        assert!(via_selection(&json!({ "ids": "v1" }), "ids").is_err());
+        assert!(via_selection(&json!({}), "ids").unwrap().is_empty());
     }
 
     /// remove=true deletes the one entry, and only from the class named: a
