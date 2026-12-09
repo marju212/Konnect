@@ -440,6 +440,41 @@ pub(crate) async fn refuse_if_board_open_in_kicad(
     )
 }
 
+/// KiCad's project window keeps the `.kicad_pro` in memory while the project
+/// is open; an editor opened from it uses that copy, and KiCad writes the copy
+/// back over the file when the project closes. A project-file edit made while
+/// KiCad's project lock (`~<name>.kicad_pro.lck`) stands beside the file is
+/// therefore undone when KiCad quits, even with every editor closed: on KiCad
+/// 10.0.8 it put a project's net classes back that way. The board check
+/// cannot see this, since no board need be open.
+pub(crate) fn refuse_if_project_open_in_kicad(
+    board_path: &std::path::Path,
+    what: &str,
+) -> Option<CallToolResult> {
+    let project = board_path.with_extension("kicad_pro");
+    let mut lock_name = std::ffi::OsString::from("~");
+    lock_name.push(project.file_name()?);
+    lock_name.push(".lck");
+    let lock = project.with_file_name(lock_name);
+    let why = match std::fs::symlink_metadata(&lock) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Ok(_) => format!(
+            "KiCad holds this project open ('{}' is present)",
+            lock.display()
+        ),
+        Err(error) => format!(
+            "KiCad's project lock '{}' could not be inspected ({error})",
+            lock.display()
+        ),
+    };
+    Some(CallToolResult::error(format!(
+        "{why}: KiCad writes its own copy of {} back when the project closes, so a {what} \
+         written now would be undone. Quit KiCad entirely (closing its editors is not \
+         enough) and retry; if no KiCad runs, the lock is stale and can be removed.",
+        project.display()
+    )))
+}
+
 // ─── Zone construction, shared by `add_zone` and its `add_copper_pour` alias ──
 
 /// KiCad's own defaults for a freshly drawn zone. Shared by both tools so the

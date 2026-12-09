@@ -139,6 +139,51 @@ async fn assign_net_to_class_refuses_while_kicad_holds_the_board() {
     assert_refused_while_kicad_holds_the_board("assign_net_to_class").await;
 }
 
+/// KiCad's project window holds the project (its `~<name>.kicad_pro.lck`
+/// stands beside it) while no editor holds this board: each writer refuses,
+/// since KiCad writes its own copy of the project file back when it quits.
+#[tokio::test]
+async fn each_writer_refuses_while_kicad_holds_the_project() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other_board = elsewhere.path().join("other.kicad_pcb");
+    std::fs::copy(
+        Path::new(FIXTURE_DIR).join("placement_fixture.kicad_pcb"),
+        &other_board,
+    )
+    .unwrap();
+
+    for tool in ["set_design_rules", "create_netclass", "assign_net_to_class"] {
+        let project = project();
+        std::fs::write(
+            project
+                .project_file
+                .with_file_name("~placement_fixture.kicad_pro.lck"),
+            "{}",
+        )
+        .unwrap();
+        let before = std::fs::read(&project.project_file).unwrap();
+        let kicad = spawn_kicad_holding_boards(&[&other_board], |_| None);
+        let handler = handler_talking_to(kicad.address()).await;
+
+        let result = call(&handler, tool, &project.board, &arguments_for(tool)).await;
+        assert!(
+            result.is_error,
+            "{tool} must refuse while KiCad holds the project: {}",
+            text_of(&result)
+        );
+        assert!(
+            text_of(&result).contains("holds this project open"),
+            "{tool} must say why it refused: {}",
+            text_of(&result)
+        );
+        assert_eq!(
+            std::fs::read(&project.project_file).unwrap(),
+            before,
+            "{tool} wrote the project file while KiCad held the project"
+        );
+    }
+}
+
 /// The control: a KiCad holding some other board does not own this project
 /// file, so each writer still writes, and the file says so.
 #[tokio::test]

@@ -49,8 +49,8 @@ pub fn tools() -> Vec<ToolDef> {
         tool!(
             "set_design_rules",
             "Set board-level design rules (clearance, trace width, via size) in the sibling KiCAD \
-             project file. Refuses while KiCad holds the board open, because KiCad's next save \
-             rewrites the project file from its own copy.",
+             project file. Refuses while KiCad holds the board or the project open, because \
+             KiCad writes the project file back from its own copy.",
             json!({
                 "type": "object",
                 "properties": {
@@ -465,6 +465,11 @@ async fn handle_set_design_rules(
     {
         return Ok(refusal);
     }
+    if let Some(refusal) =
+        crate::tools::pcb_board::refuse_if_project_open_in_kicad(&board, "design rule")
+    {
+        return Ok(refusal);
+    }
     let project_path = sibling_project_path(&board);
     let project_content = tokio::fs::read_to_string(&project_path).await?;
     let mut project: serde_json::Value = serde_json::from_str(&project_content)?;
@@ -705,6 +710,11 @@ async fn handle_set_predefined_sizes(
         "Pre-defined Sizes list",
     )
     .await?
+    {
+        return Ok(refusal);
+    }
+    if let Some(refusal) =
+        crate::tools::pcb_board::refuse_if_project_open_in_kicad(&board, "Pre-defined Sizes list")
     {
         return Ok(refusal);
     }

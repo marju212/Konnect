@@ -277,8 +277,8 @@ pub fn tools() -> Vec<ToolDef> {
             "Create or update a netclass in the project's design rules. Writes \
              net_settings in the sibling .kicad_pro (where KiCad keeps netclasses \
              since v7); the board file is never touched. Requires the project file \
-             to exist. Refuses while KiCad holds the board open, because KiCad's next \
-             save rewrites the project file from its own copy. An update changes only \
+             to exist. Refuses while KiCad holds the board or the project open, because \
+             KiCad writes the project file back from its own copy. An update changes only \
              the settings you name. To see what a \
              class holds, call get_netclasses rather than this tool: naming a class \
              that does not exist here creates it with the defaults, so a call meant \
@@ -342,8 +342,8 @@ pub fn tools() -> Vec<ToolDef> {
              the sibling .kicad_pro. The class must already exist (create_netclass). \
              Reassigning moves the net's entry to the new class; remove=true deletes \
              the entry instead (a stale one for a net the board no longer has), only \
-             when it is in the class named. Refuses while KiCad holds the board open, \
-             because KiCad's next save rewrites the project file from its own copy.",
+             when it is in the class named. Refuses while KiCad holds the board or the \
+             project open, because KiCad writes the project file back from its own copy.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1626,7 +1626,16 @@ async fn refuse_while_kicad_holds_the_board(
     ctx: &ToolContext,
     board_path: &std::path::Path,
 ) -> anyhow::Result<Option<CallToolResult>> {
-    crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, board_path, "netclass change").await
+    if let Some(refusal) =
+        crate::tools::pcb_board::refuse_if_board_open_in_kicad(ctx, board_path, "netclass change")
+            .await?
+    {
+        return Ok(Some(refusal));
+    }
+    Ok(crate::tools::pcb_board::refuse_if_project_open_in_kicad(
+        board_path,
+        "netclass change",
+    ))
 }
 
 fn save_project_settings(
