@@ -5296,6 +5296,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replace_component_embeds_a_new_symbol_once() {
+        let (dir, _env) = stub_symbol_dir();
+        let path = dir.path().join("swap_twice.kicad_sch");
+        let ctx = test_ctx();
+
+        handle_create_schematic(&json!({ "path": path.display().to_string() }), &ctx)
+            .await
+            .unwrap();
+        for (reference, x) in [("R1", 100.0), ("R2", 130.0)] {
+            handle_add_schematic_component(
+                &json!({
+                    "schematic": path.display().to_string(),
+                    "lib_id": "Device:R",
+                    "x": x, "y": 80.0,
+                    "reference": reference
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        }
+        for reference in ["R1", "R2"] {
+            let out = handle_replace_component(
+                &json!({
+                    "schematic": path.display().to_string(),
+                    "reference": reference,
+                    "new_lib_id": "Device:C_Polarized"
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+            assert!(!out.is_error, "{:?}", out.content);
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let definitions = raw
+            .split("(symbol")
+            .skip(1)
+            .filter(|rest| {
+                let t = rest.trim_start();
+                t.len() < rest.len() && t.starts_with("\"Device:C_Polarized\"")
+            })
+            .count();
+        assert_eq!(definitions, 1, "one embedded definition:\n{raw}");
+    }
+
+    #[tokio::test]
     async fn replace_component_sets_validated_unit() {
         let (dir, _env) = stub_symbol_dir();
         let path = dir.path().join("swap.kicad_sch");

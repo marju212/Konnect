@@ -1714,9 +1714,10 @@ pub fn ensure_lib_symbol_in_schematic(
     lib_id: &str,
     src: &dyn konnect_schematic_editor::library::SymbolLibrarySource,
 ) -> bool {
-    // Check if already present
-    let lib_id_check = format!("(symbol \"{}\"", lib_id);
-    if content.contains(&lib_id_check) {
+    // Check if already present: the copy this function writes puts the name on
+    // a line of its own, so a plain text match would miss it and embed the
+    // definition again on every call.
+    if has_symbol_definition(content, lib_id) {
         return true;
     }
 
@@ -1755,6 +1756,48 @@ pub fn ensure_lib_symbol_in_schematic(
         content.insert_str(ls_end, &format!("\n{}\n\t", indent_lib_symbol(&sym_def)));
     }
     true
+}
+
+/// Whether `content` holds a `(symbol "<lib_id>" ...)` definition, whatever
+/// whitespace (newlines included) stands between `symbol` and the name.
+pub(crate) fn has_symbol_definition(content: &str, lib_id: &str) -> bool {
+    let quoted = format!("\"{}\"", lib_id);
+    let mut rest = content;
+    while let Some(i) = rest.find("(symbol") {
+        let after = &rest[i + "(symbol".len()..];
+        let trimmed = after.trim_start();
+        if trimmed.len() < after.len() && trimmed.starts_with(&quoted) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+#[cfg(test)]
+mod has_symbol_definition_tests {
+    use super::has_symbol_definition;
+
+    #[test]
+    fn finds_a_definition_whose_name_stands_on_its_own_line() {
+        let content =
+            "(lib_symbols\n\t\t(symbol\n\t\t  \"Device:LED_RAGB\"\n\t\t  (pin_names)\n\t\t)\n\t)";
+        assert!(has_symbol_definition(content, "Device:LED_RAGB"));
+        assert!(has_symbol_definition(
+            "(symbol \"Device:LED_RAGB\" (pin_names))",
+            "Device:LED_RAGB"
+        ));
+    }
+
+    #[test]
+    fn ignores_units_instances_and_other_names() {
+        let content = "(symbol \"LED_RAGB_0_1\")\n(symbol\n\t(lib_id \"Device:LED_RAGB\")\n)\n(symbol_x \"Device:LED_RAGB\")";
+        assert!(!has_symbol_definition(content, "Device:LED_RAGB"));
+        assert!(!has_symbol_definition(
+            "(symbol \"Device:LED_RAGBX\")",
+            "Device:LED_RAGB"
+        ));
+    }
 }
 
 /// A resolved library definition indented to sit inside `lib_symbols`. Shared
