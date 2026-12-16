@@ -145,11 +145,12 @@ pub fn tools() -> Vec<ToolDef> {
         ),
         tool!(
             "launch_kicad_ui",
-            "Launch the KiCAD GUI application and optionally open a project file. When KiCad is already running nothing is started and the result says already_running: a second instance on an open project stops at a File Open Warning dialog and never serves IPC.",
+            "Launch the KiCAD GUI application and optionally open a project file, or open one board in KiCad's standalone PCB editor (`board`), which serves IPC for that board at once with no click in the project manager. When KiCad is already running nothing is started and the result says already_running: a second instance on an open project stops at a File Open Warning dialog and never serves IPC.",
             json!({
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "Path to .kicad_pro file to open (optional)" },
+                    "project": { "type": "string", "description": "Path to .kicad_pro file to open in the project manager (optional). The PCB editor is then opened by hand from it; use `board` to have the board open and served over IPC." },
+                    "board": { "type": "string", "description": "Path to a .kicad_pcb file: open it in the standalone PCB editor (no project manager, no schematic editor). With wait_ready the call returns once KiCad reports this board open. Not together with `project`." },
                     "allow_second_instance": {
                         "type": "boolean",
                         "description": "Start KiCad even though one is already running",
@@ -169,6 +170,27 @@ pub fn tools() -> Vec<ToolDef> {
                 "required": []
             }),
             |args, ctx| async move { handle_launch_kicad_ui(args, ctx).await }
+        ),
+        tool!(
+            "quit_kicad_ui",
+            "End the running KiCad GUI (project manager, standalone PCB editor or schematic editor) without a click. By default the open board is saved over IPC first, so KiCad has nothing to ask about; pass save: false to quit without saving, in which case a KiCad with unsaved changes stops at its own dialog and is reported as still running. Waits until the processes are gone. Unsaved work in the schematic editor is not saved by this tool and also stops KiCad at its dialog.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "save": {
+                        "type": "boolean",
+                        "description": "Save the open board over IPC before quitting",
+                        "default": true
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "How long to wait for KiCad to end, 1 to 300",
+                        "default": 20
+                    }
+                },
+                "required": []
+            }),
+            |args, ctx| async move { handle_quit_kicad_ui(args, ctx).await }
         ),
         tool!(
             "copy_routing_pattern",
@@ -803,6 +825,94 @@ fn process_list_has_kicad(output: &str) -> bool {
     })
 }
 
+/// The KiCad GUI process names in a process listing, lowercased and without
+/// path or `.exe`, each once.
+fn kicad_processes_in(output: &str) -> Vec<String> {
+    let mut names: Vec<String> = output
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| is_kicad_process_name(name))
+        .map(|name| {
+            let file_name = std::path::Path::new(name.trim_matches('"'))
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(name)
+                .to_ascii_lowercase();
+            file_name
+                .strip_suffix(".exe")
+                .unwrap_or(&file_name)
+                .to_string()
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Which KiCad GUI programs are running now.
+fn running_kicad_processes() -> Vec<String> {
+    #[cfg(target_os = "windows")]
+    let listing = std::process::Command::new("tasklist").output();
+    #[cfg(not(target_os = "windows"))]
+    let listing = std::process::Command::new("ps")
+        .args(["-A", "-o", "comm="])
+        .output();
+    listing
+        .ok()
+        .map(|output| kicad_processes_in(&String::from_utf8_lossy(&output.stdout)))
+        .unwrap_or_default()
+}
+
+/// Ask one KiCAD GUI program to end, as its own Quit does: it closes its
+/// windows and, with unsaved changes, stops at its dialog.
+fn request_kicad_quit(process: &str) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(target_os = "macos")]
+    {
+        let application = if process == "kicad" { "KiCad" } else { process };
+        std::process::Command::new("osascript")
+            .args(["-e", &format!("quit app \"{application}\"")])
+            .status()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Without /F: a close request the program may answer with a dialog.
+        std::process::Command::new("taskkill")
+            .args(["/IM", &format!("{process}.exe")])
+            .status()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        std::process::Command::new("pkill")
+            .args(["-TERM", "-x", process])
+            .status()
+    }
+}
+
+/// The standalone PCB editor that belongs to the KiCad whose GUI binary is
+/// `gui`: inside the application bundle on macOS, beside the GUI elsewhere.
+fn pcb_editor_binary(gui: &std::path::Path) -> std::path::PathBuf {
+    if cfg!(target_os = "macos") {
+        // …/KiCad.app/Contents/MacOS/kicad → …/KiCad.app/Contents/Applications/pcbnew.app/Contents/MacOS/pcbnew
+        if let Some(contents) = gui.parent().and_then(std::path::Path::parent) {
+            return contents
+                .join("Applications")
+                .join("pcbnew.app")
+                .join("Contents")
+                .join("MacOS")
+                .join("pcbnew");
+        }
+    }
+    let name = if cfg!(target_os = "windows") {
+        "pcbnew.exe"
+    } else {
+        "pcbnew"
+    };
+    match gui.parent() {
+        Some(directory) if !directory.as_os_str().is_empty() => directory.join(name),
+        _ => std::path::PathBuf::from(name),
+    }
+}
+
 /// Check if the KiCad project manager or either standalone editor is running.
 fn is_kicad_running() -> bool {
     #[cfg(target_os = "windows")]
@@ -959,6 +1069,30 @@ async fn handle_launch_kicad_ui(
         })));
     }
 
+    let board = args["board"].as_str().map(std::path::PathBuf::from);
+    if board.is_some() && args["project"].as_str().is_some() {
+        return Ok(CallToolResult::error_kind(
+            crate::mcp::error::ToolErrorKind::InvalidArgument {
+                field: "board".to_string(),
+                reason:
+                    "give either `board` (standalone PCB editor) or `project` (project manager)"
+                        .to_string(),
+            },
+            "Arguments 'board' and 'project' cannot be given together.",
+        ));
+    }
+    if let Some(board) = &board {
+        if !board.is_file() {
+            return Ok(CallToolResult::error_kind(
+                crate::mcp::error::ToolErrorKind::FileNotFound {
+                    path: board.display().to_string(),
+                },
+                format!("Board file not found: {}", board.display()),
+            ));
+        }
+        return launch_pcb_editor(ctx, &binary, board, wait_ready, timeout_secs).await;
+    }
+
     let mut cmd = tokio::process::Command::new(&binary);
     if let Some(project) = args["project"].as_str() {
         cmd.arg(project);
@@ -1019,6 +1153,193 @@ async fn handle_launch_kicad_ui(
             binary, e
         ))),
     }
+}
+
+/// Open `board` in the standalone PCB editor and, with `wait_ready`, wait
+/// until KiCad reports that board open over IPC.
+async fn launch_pcb_editor(
+    ctx: &ToolContext,
+    gui_binary: &str,
+    board: &std::path::Path,
+    wait_ready: bool,
+    timeout_secs: u64,
+) -> anyhow::Result<CallToolResult> {
+    let editor = pcb_editor_binary(std::path::Path::new(gui_binary));
+    let mut cmd = tokio::process::Command::new(&editor);
+    cmd.arg(board);
+    if let Err(error) = cmd.spawn() {
+        return Ok(CallToolResult::error(format!(
+            "Failed to launch KiCad's PCB editor ({}): {error}",
+            editor.display()
+        )));
+    }
+    if !wait_ready {
+        return Ok(CallToolResult::json(&json!({
+            "launched": true,
+            "editor": "pcbnew",
+            "board": board.display().to_string(),
+            "ipc_ready": null,
+            "board_open": null
+        })));
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let mut ipc_ready = false;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let requested = board.to_path_buf();
+        let observed = crate::tools::with_board_ipc_classified(ctx, board, move |client, _| {
+            client.find_open_board(&requested).map(|_| ())
+        })
+        .await;
+        match observed {
+            Ok(Ok(())) => {
+                return Ok(CallToolResult::json(&json!({
+                    "launched": true,
+                    "editor": "pcbnew",
+                    "board": board.display().to_string(),
+                    "ipc_ready": true,
+                    "board_open": true
+                })));
+            }
+            // KiCad answers but does not hold the board yet: it is loading.
+            Ok(Err(konnect_ipc::IpcFailure::Unreachable(_))) | Err(_) => {}
+            Ok(Err(_)) => ipc_ready = true,
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(CallToolResult::json(&json!({
+                "launched": true,
+                "editor": "pcbnew",
+                "board": board.display().to_string(),
+                "ipc_ready": ipc_ready,
+                "board_open": false,
+                "note": "The PCB editor was started but did not report this board open within \
+                         the timeout; check_kicad_ui and open_project show where it stands."
+            })));
+        }
+    }
+}
+
+async fn handle_quit_kicad_ui(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let save = args["save"].as_bool().unwrap_or(true);
+    let timeout_secs = match args.get("timeout_seconds") {
+        None | Some(serde_json::Value::Null) => 20,
+        Some(value) => match value.as_u64() {
+            Some(seconds) if (1..=300).contains(&seconds) => seconds,
+            _ => {
+                return Ok(CallToolResult::error_kind(
+                    crate::mcp::error::ToolErrorKind::InvalidArgument {
+                        field: "timeout_seconds".to_string(),
+                        reason: "must be an integer from 1 to 300".to_string(),
+                    },
+                    "Argument 'timeout_seconds' must be an integer from 1 to 300",
+                ))
+            }
+        },
+    };
+
+    let running = task::spawn_blocking(running_kicad_processes)
+        .await
+        .unwrap_or_default();
+    if running.is_empty() {
+        return Ok(CallToolResult::json(&json!({
+            "quit": false,
+            "was_running": false,
+            "note": "No KiCad GUI is running."
+        })));
+    }
+
+    // Save what the PCB editor holds, so that Quit has nothing to ask about.
+    let mut saved_boards: Vec<String> = Vec::new();
+    let mut save_note = None;
+    if save {
+        let addr = konnect_ipc::effective_ipc_address(&ctx.config.ipc_address);
+        let outcome = task::spawn_blocking(move || -> anyhow::Result<Vec<String>> {
+            let client = konnect_ipc::client::KiCadIpcClient::new(&addr);
+            let mut saved = Vec::new();
+            for document in client.get_open_documents()? {
+                let label = match &document.identifier {
+                    Some(
+                        konnect_ipc::gen::kiapi::common::types::document_specifier::Identifier::BoardFilename(name),
+                    ) => name.clone(),
+                    _ => continue,
+                };
+                client.save_document_in(document)?;
+                saved.push(label);
+            }
+            Ok(saved)
+        })
+        .await;
+        match outcome {
+            Ok(Ok(saved)) => saved_boards = saved,
+            Ok(Err(error)) => {
+                let text = format!("{error:#}");
+                if text.contains("AS_UNHANDLED") {
+                    // The project manager answers IPC but holds no board:
+                    // there is nothing to save.
+                } else {
+                    return Ok(CallToolResult::error(format!(
+                        "KiCad was not asked to quit: its open board could not be saved first \
+                         ({text}). Save it in KiCad, or pass save: false to quit without saving."
+                    )));
+                }
+            }
+            Err(error) => save_note = Some(format!("the save step did not finish: {error}")),
+        }
+    }
+
+    let targets = running.clone();
+    let requested = task::spawn_blocking(move || {
+        targets
+            .iter()
+            .map(|process| {
+                let outcome = match request_kicad_quit(process) {
+                    Ok(status) if status.success() => "asked".to_string(),
+                    Ok(status) => format!("quit request exited with {status}"),
+                    Err(error) => format!("quit request failed: {error}"),
+                };
+                (process.clone(), outcome)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    let still_running = loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let now = task::spawn_blocking(running_kicad_processes)
+            .await
+            .unwrap_or_default();
+        if now.is_empty() || std::time::Instant::now() >= deadline {
+            break now;
+        }
+    };
+
+    let mut body = json!({
+        "quit": still_running.is_empty(),
+        "was_running": running,
+        "requests": requested
+            .iter()
+            .map(|(process, outcome)| json!({ "process": process, "outcome": outcome }))
+            .collect::<Vec<_>>(),
+        "saved_boards": saved_boards,
+        "still_running": still_running,
+    });
+    if let Some(note) = save_note {
+        body["save_note"] = json!(note);
+    }
+    if !still_running.is_empty() {
+        body["note"] = json!(
+            "KiCad is still running after the timeout: it probably waits at a dialog about \
+             unsaved changes (the schematic editor's are not saved by this tool). Answer it in \
+             KiCad, or save there and call quit_kicad_ui again."
+        );
+    }
+    Ok(CallToolResult::json(&body))
 }
 
 // ─── Copy routing pattern ─────────────────────────────────────────────────────
@@ -1792,6 +2113,41 @@ mod tests {
             let error = health_timeout_seconds(&json!({ "timeout_seconds": invalid }))
                 .expect_err("out-of-range or non-integer timeout must be refused");
             assert!(error.is_error);
+        }
+    }
+
+    #[test]
+    fn kicad_processes_are_named_once_each_without_path_or_extension() {
+        let listing = "/Applications/KiCad/KiCad.app/Contents/Applications/pcbnew.app/Contents/MacOS/pcbnew\n\
+                       /usr/bin/kicad-cli\nkicad.exe   1234 Console\nPCBNEW.EXE 99\n/bin/zsh\n";
+        assert_eq!(kicad_processes_in(listing), ["kicad", "pcbnew"]);
+        assert!(kicad_processes_in("/bin/zsh\nfreerouting\n").is_empty());
+    }
+
+    #[test]
+    fn the_pcb_editor_is_found_from_the_gui_binary() {
+        let editor = pcb_editor_binary(std::path::Path::new(
+            "/Applications/KiCad/KiCad.app/Contents/MacOS/kicad",
+        ));
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                editor,
+                std::path::Path::new(
+                    "/Applications/KiCad/KiCad.app/Contents/Applications/pcbnew.app/Contents/MacOS/pcbnew"
+                )
+            );
+        } else if cfg!(target_os = "windows") {
+            assert!(editor.ends_with("pcbnew.exe"));
+        } else {
+            assert_eq!(
+                editor,
+                std::path::Path::new("/Applications/KiCad/KiCad.app/Contents/MacOS/pcbnew")
+            );
+        }
+        // A bare name on the PATH stays a bare name.
+        let bare = pcb_editor_binary(std::path::Path::new("kicad"));
+        if !cfg!(target_os = "macos") {
+            assert_eq!(bare.parent(), Some(std::path::Path::new("")));
         }
     }
 

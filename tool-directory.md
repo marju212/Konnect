@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **238 registered tools** + **7 always-visible meta-tools** = **245 total**
+- **239 registered tools** + **7 always-visible meta-tools** = **246 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -400,7 +400,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 ## Verification
 
-### `verification` · 13 tools
+### `verification` · 14 tools
 **Purpose:** DRC, design rules, layer constraints, clearance checks, KiCAD UI control. ERC lives in `sch_export` (`run_erc`), not here.
 **Source:** [`crates/konnect-core/src/tools/verification.rs`](crates/konnect-core/src/tools/verification.rs)
 
@@ -412,7 +412,8 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `set_predefined_sizes` | Write the PCB editor Pre-defined Sizes list (track widths and via pad/drill pairs) into the sibling `.kicad_pro`. These fill the Track/Via dropdowns; they are not DRC limits. |
 | `get_predefined_sizes` | Return the Pre-defined Sizes list from the sibling `.kicad_pro`, including the 0 / 0,0 netclass sentinel. |
 | `check_kicad_ui` | Check whether the KiCad GUI is running and whether IPC responds within the requested bounded timeout; when it does not, `ipc_failure` names why. |
-| `launch_kicad_ui` | Launch the KiCAD GUI application and optionally open a project file. When KiCad is already running nothing is started and the result says already_running: a second instance on an open project stops at a File Open Warning dialog and never serves IPC. |
+| `launch_kicad_ui` | Launch the KiCAD GUI and optionally open a project in its project manager, or open one board in the standalone PCB editor (`board`), which serves IPC for that board at once; with `wait_ready` the call returns when KiCad reports the board open. Reports `already_running` and starts nothing when KiCad runs. |
+| `quit_kicad_ui` | End the running KiCad GUI without a click: saves the open board over IPC first (unless `save: false`), asks each KiCad program to quit, and waits until they are gone; a KiCad that stops at an unsaved-changes dialog is reported as still running. |
 | `copy_routing_pattern` | Copy a routing pattern (traces and vias) from one region of the board to another. |
 | `set_layer_constraints` | Set per-layer design constraints (min trace width, clearance) as named rules in the sibling `.kicad_dru` custom-rules file. |
 | `set_custom_rule` | Add, replace or delete one named rule in the sibling `.kicad_dru` custom-rules file, leaving the other rules and comments untouched; the rule text is checked to be one balanced S-expression and the previous text is returned for undo. |
