@@ -1041,6 +1041,24 @@ pub(crate) fn reserved_on_other_sheets(
     (reserved, consulted, unreadable)
 }
 
+/// The numbers of `prefix` that the project's other sheets use, for a tool
+/// that hands out one new designator on the sheet at `path`. Empty when the
+/// sheet's project or its root sheet cannot be told (a lone sheet, no
+/// `.kicad_pro`): the caller then numbers by its own sheet alone.
+pub(crate) fn numbers_used_on_other_sheets(path: &Path, prefix: &str) -> BTreeSet<u32> {
+    let Ok(content) = read_consistent(path) else {
+        return BTreeSet::new();
+    };
+    let Ok(symbols) = parse_file(path, &content) else {
+        return BTreeSet::new();
+    };
+    let Ok((project, Some(root))) = select_project(path, &symbols, None) else {
+        return BTreeSet::new();
+    };
+    let (mut reserved, _, _) = reserved_on_other_sheets(&root, path, &project);
+    reserved.remove(prefix).unwrap_or_default()
+}
+
 fn parse_file(path: &Path, content: &str) -> Result<Vec<PlacedSymbol>, String> {
     let tree = parse_sexp(content).map_err(|e| format!("{}: {e}", path.display()))?;
     placed_symbols(&tree)
@@ -2365,6 +2383,10 @@ mod tests {
         assert_eq!(consulted.len(), 1, "the root only: {consulted:?}");
         assert!(unreadable.is_empty(), "{unreadable:?}");
         assert!(reserved["R"].contains(&1) && reserved["R"].contains(&3));
+        // The one-designator form a placing tool uses sees the same numbers.
+        let elsewhere = numbers_used_on_other_sheets(&child, "R");
+        assert_eq!(elsewhere, reserved["R"]);
+        assert!(numbers_used_on_other_sheets(&child, "#NONE").is_empty());
 
         let body = response_json(&annotate_file(&child, AnnotateOptions::default()));
         assert_eq!(body["outcome"]["status"], "complete", "{body}");

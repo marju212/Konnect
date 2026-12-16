@@ -217,7 +217,7 @@ pub fn tools() -> Vec<ToolDef> {
             "add_power_symbol",
             "Add a power symbol (VCC, GND, etc.) to the schematic. Snaps the position to the \
              1.27mm grid like the other placers, and reports the placed coordinates. Auto-numbers the \
-             internal #PWR reference to the lowest number free on the sheet. Preserves every \
+             internal #PWR reference to the lowest number free on the sheet and on the project's other sheets. Preserves every \
              saved hierarchy instance and reports committed-file readback; refuses stale \
              instance metadata before writing.",
             json!({
@@ -2119,12 +2119,15 @@ async fn handle_batch_rotate_labels(
     Ok(CallToolResult::json(&json!({ "rotated": rotated })))
 }
 
-/// The lowest `#PWR` number no symbol on the sheet is using.
+/// The lowest `#PWR` number that no symbol on the sheet is using and that is
+/// not in `elsewhere`, the numbers the project's other sheets use.
 ///
 /// Counting the power symbols instead re-issues a live designator after a
 /// deletion: drop `#PWR028` from a sheet of 29 and the count is 28, so the
-/// next symbol is handed `#PWR029` — still in use, silently duplicated.
-fn next_pwr_number(sch: &cse::Schematic) -> u32 {
+/// next symbol is handed `#PWR029` — still in use, silently duplicated. And
+/// a number another sheet uses is a duplicate in the project: eeschema then
+/// refuses to update the board from a schematic that is not fully annotated.
+fn next_pwr_number(sch: &cse::Schematic, elsewhere: &std::collections::BTreeSet<u32>) -> u32 {
     let used: std::collections::HashSet<u32> = sch
         .symbols
         .iter()
@@ -2132,7 +2135,9 @@ fn next_pwr_number(sch: &cse::Schematic) -> u32 {
         .filter_map(|r| r.strip_prefix("#PWR"))
         .filter_map(|n| n.parse::<u32>().ok())
         .collect();
-    (1u32..).find(|n| !used.contains(n)).unwrap_or(1)
+    (1u32..)
+        .find(|n| !used.contains(n) && !elsewhere.contains(n))
+        .unwrap_or(1)
 }
 
 async fn handle_add_power_symbol(
@@ -2172,7 +2177,8 @@ async fn handle_add_power_symbol(
     // Spelled by the rule `annotate_schematic` uses, which is eeschema's:
     // `#PWR01`, `#PWR010`, `#PWR0100`. `{:03}` put a second spelling of the
     // same number beside every eeschema-numbered symbol (#583).
-    let pwr_ref = super::sch_annotate::format_designator("#PWR", next_pwr_number(&sch));
+    let elsewhere = super::sch_annotate::numbers_used_on_other_sheets(&sch_path, "#PWR");
+    let pwr_ref = super::sch_annotate::format_designator("#PWR", next_pwr_number(&sch, &elsewhere));
 
     // Embed the power symbol definition in lib_symbols
     let lib_id = format!("power:{}", power_net);
@@ -4302,6 +4308,36 @@ mod power_symbol_tests {
             val_sexp.contains("76.454"),
             "VCC's Value belongs above the symbol at y-3.556, not below: {val_sexp}"
         );
+    }
+
+    /// A number another sheet of the project uses is not handed out: sheets
+    /// drawn one by one otherwise each start at `#PWR01`, and eeschema refuses
+    /// to update the board from a schematic with duplicate designators.
+    #[tokio::test]
+    async fn next_pwr_number_skips_what_other_sheets_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gnd.kicad_sch");
+        std::fs::write(
+            &path,
+            "(kicad_sch\n  (version 20250610)\n  (generator \"konnect\")\n  (uuid \"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\")\n  (paper \"A4\")\n  (lib_symbols\n    (symbol \"power:GND\"\n      (property \"Reference\" \"#PWR\" (at 0 -6.35 0))\n      (property \"Value\" \"GND\" (at 0 -3.81 0))\n    )\n  )\n)\n",
+        )
+        .unwrap();
+        let args = json!({
+            "schematic": path.display().to_string(),
+            "power_net": "GND",
+            "x": 100.0,
+            "y": 80.0
+        });
+        let result = handle_add_power_symbol(&args, &test_ctx()).await.unwrap();
+        assert!(!result.is_error, "{result:?}");
+        let sch = cse::Schematic::load(&path).unwrap();
+
+        // The sheet holds #PWR01; other sheets hold 2, 3 and 5.
+        let elsewhere: std::collections::BTreeSet<u32> = [2, 3, 5].into();
+        assert_eq!(next_pwr_number(&sch, &elsewhere), 4);
+        assert_eq!(next_pwr_number(&sch, &Default::default()), 2);
+        // A lone sheet with no project has no other sheets to ask.
+        assert!(super::super::sch_annotate::numbers_used_on_other_sheets(&path, "#PWR").is_empty());
     }
 
     /// Numbering by count re-issued a designator that was still on the sheet:
