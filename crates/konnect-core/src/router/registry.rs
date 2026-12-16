@@ -118,9 +118,9 @@ pub static ALL_TOOLSETS: &[ToolsetMeta] = &[
     },
     ToolsetMeta {
         name: "verification",
-        description: "DRC, design rules, layer constraints, custom rules, clearance checks, KiCAD UI control (ERC is in sch_export)",
+        description: "DRC, design rules, layer constraints, custom rules, clearance checks, KiCAD UI control (ERC is in sch_export); restore the library pad data an IPC edit loses and remove footprint fields through the saved file",
         category: "verification",
-        tool_count: 11,
+        tool_count: 13,
     },
     ToolsetMeta {
         name: "config",

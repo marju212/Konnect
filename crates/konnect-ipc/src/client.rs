@@ -2506,6 +2506,33 @@ impl KiCadIpcClient {
         Ok(())
     }
 
+    /// Save one proven-open board to its own file.
+    pub fn save_document_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<()> {
+        let cmd = kiapi::common::commands::SaveDocument {
+            document: Some(document),
+        };
+        self.send_command(&cmd, "kiapi.common.commands.SaveDocument")?;
+        Ok(())
+    }
+
+    /// Discard KiCad's in-memory copy of one open board and load its saved
+    /// file again (KiCad's File > Revert). Undo history ends with it. A caller
+    /// that changed the file on disk uses this to make KiCad hold the change;
+    /// KiCad 10.0.8 answers once the board is loaded again.
+    pub fn revert_document_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+    ) -> Result<()> {
+        let cmd = kiapi::common::commands::RevertDocument {
+            document: Some(document),
+        };
+        self.send_command(&cmd, "kiapi.common.commands.RevertDocument")?;
+        Ok(())
+    }
+
     /// Begin a commit (undo group).
     pub fn begin_commit(&self) -> Result<String> {
         let cmd = kiapi::common::commands::BeginCommit {};

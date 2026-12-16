@@ -117,8 +117,18 @@ Follow this sequence for a clean PCB workflow:
 4. **Place components** — position all footprints
 5. **Route traces** — connect all nets
 6. **Copper pour** — add ground/power zones last
-7. **DRC** — run design rule check
-8. **Save** — `save_project`
+7. **Restore library pad data** — KiCad 10's IPC API cannot carry a pad's
+   fabrication property (heatsink, fiducial, BGA), and every IPC edit of a
+   footprint (placement, move, text, schematic sync) sends the whole footprint,
+   so the property is lost and DRC reports that the footprint differs from its
+   library copy. After the
+   last IPC edit of the footprints, run `restore_library_pad_data` (verification
+   toolset; dry run, then apply with its revision): it adds what the library has and the board
+   lacks, by saving the board, editing the saved file and having KiCad revert to
+   it, which ends KiCad's undo history. `update_pcb_from_schematic` does the
+   same after its own apply when called with `restore_pad_data: true`.
+8. **DRC** — run design rule check
+9. **Save** — `save_project`
 
 Do NOT add copper pours before routing is complete — they interfere with interactive routing.
 
@@ -143,6 +153,8 @@ Do NOT add copper pours before routing is complete — they interfere with inter
 |---------------------------|---------------------------------------------|
 | `place_component`         | Position one footprint via IPC or safe file fallback |
 | `update_footprints_from_library` | Refresh placed definitions from linked libraries |
+| `restore_library_pad_data` | Give footprints back the library pad data an IPC edit loses (pad fabrication property, zone connection, margins) |
+| `remove_footprint_fields` | Remove one named field from placed footprints |
 | `move_component`          | Relocate a footprint via IPC or safe file fallback |
 | `rotate_component`        | Rotate a footprint via IPC or safe file fallback |
 | `flip_component`          | Set F.Cu/B.Cu via native IPC (KiCad 10.0.6+) or safe file fallback |

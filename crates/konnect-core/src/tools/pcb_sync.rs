@@ -450,6 +450,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
     let allow_routed_pad_net_changes = args["allow_routed_pad_net_changes"]
         .as_bool()
         .unwrap_or(false);
+    let restore_pad_data = args["restore_pad_data"].as_bool().unwrap_or(false);
     let expected_revision = args["expected_plan_revision"].as_str().map(str::to_string);
     if !dry_run && expected_revision.is_none() {
         return Ok(CallToolResult::error_kind(
@@ -624,6 +625,9 @@ pub(crate) async fn handle_update_pcb_from_schematic(
     .await?;
 
     Ok(match result {
+        BoardWrite::Ipc(result) if restore_pad_data && !dry_run => {
+            with_pad_data_restore(ctx, &board, result).await
+        }
         BoardWrite::Ipc(result) => result,
         BoardWrite::File(reason) => conflict_result(format!(
             "{} update_pcb_from_schematic is live-IPC-only and never edits the board file \
@@ -650,6 +654,36 @@ pub(crate) async fn handle_update_pcb_from_schematic(
             conflict_result(message)
         }
     })
+}
+
+/// After an applied sync, restore the library pad data its IPC rewrite lost
+/// and put the restore's report into the sync's response. A sync that did not
+/// apply is handed back as it is.
+async fn with_pad_data_restore(
+    ctx: &ToolContext,
+    board: &Path,
+    result: CallToolResult,
+) -> CallToolResult {
+    if result.is_error {
+        return result;
+    }
+    let Some(mut body) = result.content.iter().find_map(|content| match content {
+        ToolContent::Text { text } => serde_json::from_str::<serde_json::Value>(text).ok(),
+        _ => None,
+    }) else {
+        return result;
+    };
+    if body["status"] != "applied" {
+        return result;
+    }
+    let restore = super::pcb_saved_board::restore_after_ipc_rewrite(ctx, board).await;
+    if restore["status"] == "applied" {
+        body["undo"] = serde_json::json!(
+            "The pad data restore saved the board and had KiCad load it again, which ended KiCad's undo history: the sync is in the saved file (version control is the way back)."
+        );
+    }
+    body["pad_data_restore"] = restore;
+    CallToolResult::json(&body)
 }
 
 fn sync_response(
@@ -1213,8 +1247,8 @@ fn pad_property_warnings<'a>(
             format!(
                 "{reference} has pads with {list}, which KiCad's IPC API cannot carry; this \
                  update drops it and {reference} then differs from its library footprint. \
-                 Restore it with KiCad's Tools > Update Footprints from Library on \
-                 {reference} (text and fabrication-attribute options off)."
+                 Restore it with restore_library_pad_data after the apply, or pass \
+                 restore_pad_data: true to this apply."
             ),
             Some(reference),
         ));

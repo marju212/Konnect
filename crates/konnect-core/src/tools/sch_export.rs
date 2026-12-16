@@ -203,7 +203,8 @@ pub fn tools() -> Vec<ToolDef> {
                     "board": { "type": "string", "description": "Matching .kicad_pcb path currently open in KiCad" },
                     "dry_run": { "type": "boolean", "description": "Plan without changing the board", "default": true },
                     "expected_plan_revision": { "type": "string", "description": "Required for apply; exact revision returned by the latest dry run" },
-                    "allow_routed_pad_net_changes": { "type": "boolean", "description": "Reassign a pad whose net changes even when a track or via of its old net touches it, as KiCad's own update does. The copper keeps its old net and each such pad is named in `warnings` (routed_pad_net_changed): re-route or re-net it afterwards. Pass the same value on the dry run and the apply.", "default": false }
+                    "allow_routed_pad_net_changes": { "type": "boolean", "description": "Reassign a pad whose net changes even when a track or via of its old net touches it, as KiCad's own update does. The copper keeps its old net and each such pad is named in `warnings` (routed_pad_net_changed): re-route or re-net it afterwards. Pass the same value on the dry run and the apply.", "default": false },
+                    "restore_pad_data": { "type": "boolean", "description": "After a successful apply, give the footprints back the library pad data KiCad's IPC API cannot carry (a pad's fabrication property such as heatsink or fiducial) and an IPC placement loses (zone connection, clearance, margins), as restore_library_pad_data does for the whole board: the board is saved, its file edited, and KiCad reverts to it, so unsaved edits are saved and the undo history ends. Its report is returned as `pad_data_restore`. Ignored on a dry run.", "default": false }
                 },
                 "required": ["schematic", "board"]
             }),

@@ -118,7 +118,21 @@ fn write_atomic_unlocked_with(
     content: &str,
     before_replace: impl FnOnce(),
 ) -> Result<(), SexpError> {
-    ensure_kicad_design_document_is_closed(path)?;
+    write_atomic_unlocked_guarded(path, content, before_replace, true)
+}
+
+/// The body of every atomic write. `refuse_editor_lock` is false only for
+/// [`write_atomic_if_unchanged_under_editor`], whose caller answers for the
+/// editor that holds the document.
+fn write_atomic_unlocked_guarded(
+    path: &Path,
+    content: &str,
+    before_replace: impl FnOnce(),
+    refuse_editor_lock: bool,
+) -> Result<(), SexpError> {
+    if refuse_editor_lock {
+        ensure_kicad_design_document_is_closed(path)?;
+    }
     let (tmp_path, mut file) = create_scratch_file(path)?;
 
     // Remove the scratch file unless the rename below succeeds.
@@ -136,7 +150,9 @@ fn write_atomic_unlocked_with(
     // A lock may have appeared while the scratch file was being written.
     // Recheck at the last refusal point before replacing the document.
     before_replace();
-    ensure_kicad_design_document_is_closed(path)?;
+    if refuse_editor_lock {
+        ensure_kicad_design_document_is_closed(path)?;
+    }
     std::fs::rename(&tmp_path, path)?;
     cleanup.disarm();
     sync_parent_directory(path.parent().unwrap_or_else(|| Path::new(".")))?;
@@ -164,6 +180,39 @@ pub fn write_atomic_if_unchanged(
     }
 
     write_atomic_unlocked(path, content)?;
+    if std::fs::read_to_string(path)? != content {
+        return Err(SexpError::Conflict {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+/// As [`write_atomic_if_unchanged`], for a document a KiCad editor holds open
+/// (its `~name.lck` stands beside it).
+///
+/// Every other writer refuses such a document, because the editor's next save
+/// overwrites the file from its own memory. This one is for a caller that
+/// answers for that editor over IPC: it has just made the editor save, so
+/// `expected` is what the editor holds, and it makes the editor load the file
+/// again (`RevertDocument`) before anything else touches it. Without both
+/// halves the edit is lost or the editor's work is; do not call it otherwise.
+pub fn write_atomic_if_unchanged_under_editor(
+    path: &Path,
+    expected: &str,
+    content: &str,
+) -> Result<(), SexpError> {
+    let lock = open_document_lock(path)?;
+    <std::fs::File as FileExt>::lock(&lock)?;
+
+    let current = read_string_unlocked(path)?;
+    if current != expected {
+        return Err(SexpError::Conflict {
+            path: path.to_path_buf(),
+        });
+    }
+
+    write_atomic_unlocked_guarded(path, content, || {}, false)?;
     if std::fs::read_to_string(path)? != content {
         return Err(SexpError::Conflict {
             path: path.to_path_buf(),

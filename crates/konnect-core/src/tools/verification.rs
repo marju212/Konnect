@@ -16,7 +16,7 @@ use tokio::task;
 // ─── Tool definitions ─────────────────────────────────────────────────────────
 
 pub fn tools() -> Vec<ToolDef> {
-    vec![
+    let mut tools = vec![
         tool!(
             "run_drc",
             "Run the Design Rule Check on the PCB and return structured violation results, \
@@ -259,7 +259,10 @@ pub fn tools() -> Vec<ToolDef> {
             }),
             |args, ctx| async move { handle_check_clearance(args, ctx).await }
         ),
-    ]
+    ];
+    // What an IPC edit loses and DRC then reports as lib_footprint_mismatch.
+    tools.extend(super::pcb_saved_board::tools());
+    tools
 }
 
 // ─── Handlers ─────────────────────────────────────────────────────────────────
