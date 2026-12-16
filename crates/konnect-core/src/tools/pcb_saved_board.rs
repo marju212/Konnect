@@ -72,6 +72,9 @@ const FOOTPRINT_ANCHORS: &[&str] = &[
 /// The fields every footprint has; KiCad does not let them go.
 const MANDATORY_FIELDS: &[&str] = &["Reference", "Value", "Datasheet", "Description"];
 
+/// How many changes a response lists; the rest are counted.
+const LISTED_ENTRIES: usize = 40;
+
 /// Pad positions of a placed footprint and its library copy agree within this.
 const POSITION_TOLERANCE_MM: f64 = 0.005;
 
@@ -497,10 +500,18 @@ fn plan_body(plan: &FilePlan, revision: &str, status: &str, source: &str) -> Val
             "changes": plan.changes.len(),
             "kept_board_values": plan.kept.len(),
         },
-        "changes": plan.changes,
-        "kept_board_values": plan.kept,
+        // A board-wide plan can run to hundreds of entries; the counts above
+        // and the revision cover them all, the listing shows the first.
+        "changes": listed(&plan.changes),
+        "changes_omitted": plan.changes.len().saturating_sub(LISTED_ENTRIES),
+        "kept_board_values": listed(&plan.kept),
+        "kept_board_values_omitted": plan.kept.len().saturating_sub(LISTED_ENTRIES),
         "diagnostics": plan.diagnostics,
     })
+}
+
+fn listed(entries: &[Value]) -> &[Value] {
+    &entries[..entries.len().min(LISTED_ENTRIES)]
 }
 
 /// Apply the plan to the saved file: read it, plan it again (it must be the
@@ -1409,6 +1420,20 @@ mod tests {
         let plan = plan_field_removal(&source, "KiLib_Generator", Some(&other)).unwrap();
         assert!(plan.changes.is_empty());
         assert_eq!(plan.footprints_checked, 1);
+    }
+
+    #[test]
+    fn a_long_plan_is_counted_in_full_and_listed_in_part() {
+        let mut plan = FilePlan::default();
+        for index in 0..LISTED_ENTRIES + 7 {
+            plan.changes
+                .push(json!({ "reference": format!("R{index}") }));
+        }
+        let body = plan_body(&plan, "rev", "ready", "file");
+        assert_eq!(body["counts"]["changes"], LISTED_ENTRIES + 7);
+        assert_eq!(body["changes"].as_array().unwrap().len(), LISTED_ENTRIES);
+        assert_eq!(body["changes_omitted"], 7);
+        assert_eq!(body["kept_board_values_omitted"], 0);
     }
 
     #[test]
