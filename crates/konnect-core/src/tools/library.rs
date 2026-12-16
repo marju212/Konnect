@@ -462,6 +462,7 @@ pub fn tools() -> Vec<ToolDef> {
     {
         tools.insert(after_create_footprint + offset, tool);
     }
+    tools.push(super::pcb_saved_board::replace_tool());
     tools
 }
 

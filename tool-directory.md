@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **239 registered tools** + **7 always-visible meta-tools** = **246 total**
+- **240 registered tools** + **7 always-visible meta-tools** = **247 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -347,7 +347,7 @@ and Windows servers do not.
 
 ## Library
 
-### `library` · 17 tools
+### `library` · 18 tools
 **Purpose:** Search, register, and author symbol and footprint libraries — create symbols and footprints, edit pads, graphics, metadata and 3D models.
 **Source:** [`crates/konnect-core/src/tools/library.rs`](crates/konnect-core/src/tools/library.rs)
 
@@ -370,6 +370,7 @@ and Windows servers do not.
 | `get_footprint_info` | Return detailed information about a footprint. Set `include_graphics` (and optionally `graphics_layer`) to inspect supported top-level primitives, geometry, stroke, fill, and item IDs. |
 | `search_footprints` | Search for footprints across all registered libraries by name or keyword. |
 | `get_symbol_info` | Return detailed information about a schematic symbol: pins, properties, description. |
+| `replace_footprints_from_library` | After a library footprint was edited: rewrite the footprints placed from it (named by `references` or `library_ids`) as copies of the library file as it is now. The library's own text goes into the saved board file, so pads keep their fabrication properties, zone connection, margins and custom shapes. Keeps position, rotation, lock, symbol link, fields and their places, pad nets, DNP and exclusion flags, and the 3D models unless `reset_3d_models`. Refuses back-side footprints and content it cannot carry. Dry run by default; the apply saves the open board, edits the saved file and has KiCad revert to it, or edits the file alone when no KiCad holds the board. |
 
 ---
 

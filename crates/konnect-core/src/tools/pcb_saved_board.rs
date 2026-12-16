@@ -89,6 +89,10 @@ struct FilePlan {
     /// A diagnostic that makes the whole plan unusable (a named reference that
     /// is not on the board): nothing is edited.
     conflict: bool,
+    /// The plan describes a rewrite, not a difference: planning the edited
+    /// board again names the same footprints, so "nothing is left to do"
+    /// cannot be the check that the edit took.
+    repeats: bool,
 }
 
 impl FilePlan {
@@ -401,7 +405,23 @@ async fn run_saved_board_edit(
         let reloaded = client
             .save_document_to_string_in(document)
             .context("the board file was edited and KiCad reverted to it, but its reloaded copy could not be read back")?;
-        let remaining = live_planner(&reloaded)?;
+        let mut remaining = live_planner(&reloaded)?;
+        if plan.repeats {
+            // A rewrite is held to what it wrote: every footprint is still
+            // there and its pads are as many as its library copy's.
+            let rewritten = remaining.changes.len();
+            remaining
+                .changes
+                .retain(|change| change["pads_before"] != change["pads_after"]);
+            if rewritten != plan.changes.len() {
+                remaining.changes.push(json!({
+                    "message": format!(
+                        "{} footprints were rewritten and {rewritten} are found after the reload",
+                        plan.changes.len()
+                    )
+                }));
+            }
+        }
         let mut body = plan_body(&plan, &revision, "applied", "live");
         body["saved"] = json!(true);
         body["reloaded_in_kicad"] = json!(true);
@@ -534,6 +554,7 @@ fn edit_board_file(
             board.display()
         );
     }
+    let repeats = plan.repeats;
     let updated = apply_edits(content.clone(), plan.edits);
     let root = konnect_sexp::parse_sexp(&updated).map_err(|error| {
         anyhow!("the edited board would not parse ({error}); nothing was changed")
@@ -542,7 +563,7 @@ fn edit_board_file(
         bail!("the edited board would not be a (kicad_pcb …) form; nothing was changed");
     }
     let after = planner(&updated)?;
-    if !after.changes.is_empty() {
+    if !repeats && !after.changes.is_empty() {
         bail!(
             "the edit would leave {} planned change(s) undone; nothing was changed",
             after.changes.len()
@@ -1063,6 +1084,733 @@ fn restore_one_footprint(
     Ok(())
 }
 
+// ─── Replacing placed footprints by their library copies ────────────────────
+
+/// What a placed footprint takes from its library footprint when it is
+/// replaced, by the tag of the child.
+const REPLACED_CHILDREN: &[&str] = &[
+    "descr",
+    "tags",
+    "solder_mask_margin",
+    "solder_paste_margin",
+    "solder_paste_margin_ratio",
+    "solder_paste_ratio",
+    "clearance",
+    "zone_connect",
+    "attr",
+    "net_tie_pad_groups",
+    "private_layers",
+    "duplicate_pad_numbers_are_jumpers",
+    "jumper_pad_groups",
+    "fp_line",
+    "fp_rect",
+    "fp_circle",
+    "fp_arc",
+    "fp_poly",
+    "fp_curve",
+    "fp_text",
+    "pad",
+];
+
+/// Children of a placed footprint that are the instance's own and stay.
+const KEPT_BOARD_CHILDREN: &[&str] = &[
+    "layer",
+    "uuid",
+    "at",
+    "property",
+    "path",
+    "sheetname",
+    "sheetfile",
+    "locked",
+    "placed",
+    "units",
+    "component_classes",
+    "embedded_fonts",
+    "model",
+    "tedit",
+    "tstamp",
+    // KiCad's live board text (SaveDocumentToString) heads every footprint
+    // with these three; the saved file does not.
+    "version",
+    "generator",
+    "generator_version",
+];
+
+/// Children of a library footprint that describe the file, not the part.
+const LIBRARY_FILE_CHILDREN: &[&str] = &[
+    "version",
+    "generator",
+    "generator_version",
+    "layer",
+    "property",
+    "embedded_fonts",
+    "uuid",
+    "tedit",
+    "tstamp",
+    "at",
+    "locked",
+    "placed",
+];
+
+const GRAPHIC_CHILDREN: &[&str] = &[
+    "fp_line",
+    "fp_rect",
+    "fp_circle",
+    "fp_arc",
+    "fp_poly",
+    "fp_curve",
+    "fp_text",
+];
+
+/// An angle as KiCad writes it, in (-180, 180].
+fn normalized_angle(degrees: f64) -> f64 {
+    let turned = degrees.rem_euclid(360.0);
+    if turned > 180.0 {
+        turned - 360.0
+    } else {
+        turned
+    }
+}
+
+/// A direct child's range with the line break and indentation ahead of it,
+/// when it stands on a line of its own: what to take out to remove the child.
+fn with_its_line(content: &str, start: usize, end: usize) -> (usize, usize) {
+    match content[..start].rfind('\n') {
+        Some(newline)
+            if content[newline + 1..start]
+                .chars()
+                .all(|c| c == ' ' || c == '\t') =>
+        {
+            (newline, end)
+        }
+        _ => (start, end),
+    }
+}
+
+/// Rewrite the `(at x y [angle] [unlocked])` of a pad or text for a footprint
+/// turned by `rotation`: KiCad stores a child's angle on the board, the
+/// library's angle plus the footprint's.
+fn turned_at(at: &str, rotation: f64) -> Result<String> {
+    let inner = at
+        .strip_prefix('(')
+        .and_then(|rest| rest.strip_suffix(')'))
+        .context("a position is not a list")?;
+    let mut words = inner.split_whitespace();
+    if words.next() != Some("at") {
+        bail!("a position does not start with 'at'");
+    }
+    let x = words.next().context("a position has no x")?;
+    let y = words.next().context("a position has no y")?;
+    let mut angle = 0.0;
+    let mut unlocked = false;
+    for word in words {
+        if word == "unlocked" {
+            unlocked = true;
+        } else {
+            angle = word
+                .parse::<f64>()
+                .with_context(|| format!("'{word}' in a position is not an angle"))?;
+        }
+    }
+    let angle = normalized_angle(angle + rotation);
+    let mut text = format!("(at {x} {y}");
+    if angle != 0.0 {
+        text.push_str(&format!(" {angle}"));
+    }
+    if unlocked {
+        text.push_str(" unlocked");
+    }
+    text.push(')');
+    Ok(text)
+}
+
+/// A library child made ready for a placed footprint: its angle turned with
+/// the footprint (pads and texts), its uuid new, a pad's net and pin data
+/// from the pad it replaces.
+fn placed_child(
+    text: &str,
+    head: &str,
+    rotation: f64,
+    pad_tokens: &[String],
+    new_uuid: &dyn Fn() -> String,
+) -> Result<String> {
+    let mut edits = Vec::new();
+    let mut has_uuid = false;
+    let mut child_indent: Option<String> = None;
+    for (start, end) in find_direct_child_blocks(text, head) {
+        let child = &text[start..end];
+        let line_start = text[..start].rfind('\n').map_or(0, |index| index + 1);
+        let ahead = &text[line_start..start];
+        if child_indent.is_none() && line_start > 0 && ahead.chars().all(|c| c == ' ' || c == '\t')
+        {
+            child_indent = Some(ahead.to_string());
+        }
+        match block_head(child) {
+            "at" if head == "pad" || head == "fp_text" => {
+                edits.push(SexpEdit::replace(start, end, turned_at(child, rotation)?));
+            }
+            "uuid" => {
+                has_uuid = true;
+                edits.push(SexpEdit::replace(
+                    start,
+                    end,
+                    format!("(uuid \"{}\")", new_uuid()),
+                ));
+            }
+            // A library pad carries no net; one copied from a board might.
+            "net" | "pinfunction" | "pintype" if head == "pad" => {
+                let (from, to) = with_its_line(text, start, end);
+                edits.push(SexpEdit::delete(from, to));
+            }
+            _ => {}
+        }
+    }
+    let mut tail: Vec<String> = pad_tokens.to_vec();
+    if !has_uuid {
+        tail.push(format!("(uuid \"{}\")", new_uuid()));
+    }
+    if !tail.is_empty() {
+        let close = text.len() - 1;
+        let last_line = text[..close].rfind('\n');
+        match (last_line, child_indent) {
+            (Some(newline), Some(indent))
+                if text[newline + 1..close]
+                    .chars()
+                    .all(|c| c == ' ' || c == '\t') =>
+            {
+                let lines: String = tail
+                    .iter()
+                    .map(|token| format!("\n{indent}{token}"))
+                    .collect();
+                edits.push(SexpEdit::insert(newline, lines));
+            }
+            _ => {
+                let words: String = tail.iter().map(|token| format!(" {token}")).collect();
+                edits.push(SexpEdit::insert(close, words));
+            }
+        }
+    }
+    Ok(apply_edits(text.to_string(), edits))
+}
+
+/// The `(attr …)` of a replaced footprint: how it is mounted and what its
+/// courtyard and mask may do come from the library; whether it is fitted,
+/// listed and placed is the board's own.
+fn merged_attr(library: Option<&str>, board: Option<&str>) -> Option<String> {
+    let words = |text: Option<&str>| -> BTreeSet<String> {
+        text.and_then(|text| text.strip_prefix('(')?.strip_suffix(')'))
+            .map(|inner| {
+                inner
+                    .split_whitespace()
+                    .skip(1)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (library, board) = (words(library), words(board));
+    let mut attr = Vec::new();
+    for mounting in ["smd", "through_hole"] {
+        if library.contains(mounting) {
+            attr.push(mounting);
+        }
+    }
+    for (flag, from_library) in [
+        ("board_only", false),
+        ("exclude_from_pos_files", false),
+        ("exclude_from_bom", false),
+        ("allow_missing_courtyard", true),
+        ("dnp", false),
+        ("allow_soldermask_bridges", true),
+    ] {
+        let source = if from_library { &library } else { &board };
+        if source.contains(flag) {
+            attr.push(flag);
+        }
+    }
+    (!attr.is_empty()).then(|| format!("(attr {})", attr.join(" ")))
+}
+
+/// A library child's text set one level deeper, as the children of a placed
+/// footprint stand.
+fn one_level_deeper(text: &str) -> String {
+    let mut lines = text.lines();
+    let mut deeper = lines.next().unwrap_or_default().to_string();
+    for line in lines {
+        deeper.push_str("\n\t");
+        deeper.push_str(line);
+    }
+    deeper
+}
+
+fn short_hash(text: &str) -> String {
+    let squeezed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let digest = format!("{:x}", Sha256::digest(squeezed.as_bytes()));
+    digest[..12].to_string()
+}
+
+struct ReplaceSelection<'a> {
+    references: Option<&'a BTreeSet<String>>,
+    library_ids: Option<&'a BTreeSet<String>>,
+    reset_3d_models: bool,
+}
+
+fn plan_replacement(
+    board: &str,
+    selection: &ReplaceSelection<'_>,
+    resolve: &dyn Fn(&str) -> Result<String>,
+    new_uuid: &dyn Fn() -> String,
+) -> Result<FilePlan> {
+    let footprints = placed_footprints(board)?;
+    let mut plan = FilePlan {
+        diagnostics: missing_reference_diagnostics(&footprints, selection.references),
+        repeats: true,
+        ..FilePlan::default()
+    };
+    let mut libraries: BTreeMap<String, std::result::Result<String, String>> = BTreeMap::new();
+    for footprint in &footprints {
+        let by_reference = selection
+            .references
+            .is_some_and(|set| set.contains(&footprint.reference));
+        let by_library = selection
+            .library_ids
+            .is_some_and(|set| set.contains(&footprint.library_id));
+        if !by_reference && !by_library {
+            continue;
+        }
+        plan.footprints_checked += 1;
+        let source = libraries
+            .entry(footprint.library_id.clone())
+            .or_insert_with(|| {
+                resolve(&footprint.library_id).map_err(|error| format!("{error:#}"))
+            });
+        let source = match source {
+            Ok(source) => source.as_str(),
+            Err(message) => {
+                plan.diagnostics.push(json!({
+                    "code": "library_footprint_unavailable",
+                    "reference": footprint.reference,
+                    "library_id": footprint.library_id,
+                    "message": format!("{} cannot be read: {message}", footprint.library_id),
+                }));
+                continue;
+            }
+        };
+        if let Err(error) = replace_one_footprint(footprint, source, selection, new_uuid, &mut plan)
+        {
+            plan.diagnostics.push(json!({
+                "code": "footprint_not_replaceable",
+                "reference": footprint.reference,
+                "library_id": footprint.library_id,
+                "message": format!("{} is left as it is: {error:#}", footprint.reference),
+            }));
+        }
+    }
+    if !plan.diagnostics.is_empty() {
+        // Nothing is rewritten while one named footprint cannot be: the
+        // caller narrows the selection or mends the cause.
+        plan.conflict = true;
+        plan.edits.clear();
+        plan.changes.clear();
+    }
+    Ok(plan)
+}
+
+fn replace_one_footprint(
+    footprint: &PlacedFootprint<'_>,
+    library: &str,
+    selection: &ReplaceSelection<'_>,
+    new_uuid: &dyn Fn() -> String,
+    plan: &mut FilePlan,
+) -> Result<()> {
+    let text = footprint.text;
+    let children = find_direct_child_blocks(text, "footprint");
+    let child = |range: &(usize, usize)| &text[range.0..range.1];
+
+    // What the placed footprint is: front side only, with nothing this
+    // rewrite would lose or leave dangling.
+    let mut rotation = 0.0;
+    let mut indent = "\t\t".to_string();
+    for (index, range) in children.iter().enumerate() {
+        let head = block_head(child(range));
+        if index == 0 {
+            let line_start = text[..range.0].rfind('\n').map_or(0, |at| at + 1);
+            let ahead = &text[line_start..range.0];
+            if line_start > 0 && ahead.chars().all(|c| c == ' ' || c == '\t') {
+                indent = ahead.to_string();
+            }
+        }
+        match head {
+            "layer" => {
+                let layer = konnect_sexp::parse_sexp(child(range))
+                    .ok()
+                    .and_then(|node| node.get(1).and_then(SexpNode::as_str).map(str::to_string))
+                    .unwrap_or_default();
+                if layer != "F.Cu" {
+                    bail!(
+                        "it is on {layer}, and a library copy is written for the front side only"
+                    );
+                }
+            }
+            "at" => {
+                rotation = konnect_sexp::parse_sexp(child(range))
+                    .ok()
+                    .and_then(|node| node.get_f64(3))
+                    .unwrap_or(0.0);
+            }
+            head if REPLACED_CHILDREN.contains(&head) || KEPT_BOARD_CHILDREN.contains(&head) => {}
+            other => bail!("the placed footprint holds '{other}', which this rewrite cannot carry"),
+        }
+    }
+
+    // What the library gives.
+    let library_children = find_direct_child_blocks(library, "footprint");
+    if library_children.is_empty() {
+        bail!("its library file is not a (footprint …) of KiCad 6 or later");
+    }
+    let library_child = |range: &(usize, usize)| &library[range.0..range.1];
+    let mut net_tokens: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut pads_before = 0usize;
+    let mut graphics_before = 0usize;
+    for range in &children {
+        let block = child(range);
+        match block_head(block) {
+            "pad" => {
+                pads_before += 1;
+                let number = konnect_sexp::parse_sexp(block)
+                    .ok()
+                    .and_then(|node| node.get(1).and_then(SexpNode::as_str).map(str::to_string))
+                    .unwrap_or_default();
+                let tokens: Vec<String> = find_direct_child_blocks(block, "pad")
+                    .into_iter()
+                    .map(|(start, end)| &block[start..end])
+                    .filter(|token| matches!(block_head(token), "net" | "pinfunction" | "pintype"))
+                    .map(|token| token.trim().to_string())
+                    .collect();
+                if !tokens.is_empty() {
+                    net_tokens.entry(number).or_insert(tokens);
+                }
+            }
+            head if GRAPHIC_CHILDREN.contains(&head) => graphics_before += 1,
+            _ => {}
+        }
+    }
+
+    let old_attr = children
+        .iter()
+        .map(child)
+        .find(|block| block_head(block) == "attr");
+    let library_attr = library_children
+        .iter()
+        .map(library_child)
+        .find(|block| block_head(block) == "attr");
+    let attr = merged_attr(library_attr, old_attr);
+
+    let mut heading = Vec::new(); // descr, tags
+    let mut body = Vec::new(); // overrides, attr, graphics, pads
+    let mut models = Vec::new();
+    let mut library_pads = BTreeSet::new();
+    let mut pads_after = 0usize;
+    let mut graphics_after = 0usize;
+    let mut attr_placed = false;
+    for range in &library_children {
+        let block = library_child(range);
+        let head = block_head(block);
+        match head {
+            "descr" | "tags" => heading.push(one_level_deeper(block.trim())),
+            "attr" => {
+                if let Some(attr) = &attr {
+                    body.push(attr.clone());
+                }
+                attr_placed = true;
+            }
+            "pad" => {
+                let number = konnect_sexp::parse_sexp(block)
+                    .ok()
+                    .and_then(|node| node.get(1).and_then(SexpNode::as_str).map(str::to_string))
+                    .unwrap_or_default();
+                let tokens = net_tokens.get(&number).cloned().unwrap_or_default();
+                library_pads.insert(number);
+                pads_after += 1;
+                body.push(one_level_deeper(&placed_child(
+                    block, "pad", rotation, &tokens, new_uuid,
+                )?));
+            }
+            "fp_text" => {
+                // Before KiCad 8 the reference and value were texts of the
+                // library footprint; on a board they are fields, which stay.
+                let kind = block
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .trim_end_matches(')');
+                if kind != "user" {
+                    continue;
+                }
+                graphics_after += 1;
+                body.push(one_level_deeper(&placed_child(
+                    block,
+                    "fp_text",
+                    rotation,
+                    &[],
+                    new_uuid,
+                )?));
+            }
+            head if GRAPHIC_CHILDREN.contains(&head) => {
+                graphics_after += 1;
+                body.push(one_level_deeper(&placed_child(
+                    block,
+                    head,
+                    rotation,
+                    &[],
+                    new_uuid,
+                )?));
+            }
+            head if REPLACED_CHILDREN.contains(&head) => body.push(one_level_deeper(block.trim())),
+            "model" => {
+                if selection.reset_3d_models {
+                    models.push(one_level_deeper(block.trim()));
+                }
+            }
+            head if LIBRARY_FILE_CHILDREN.contains(&head) => {}
+            other => {
+                bail!("its library footprint holds '{other}', which this rewrite cannot carry")
+            }
+        }
+    }
+    if !attr_placed {
+        if let Some(attr) = attr {
+            body.insert(0, attr);
+        }
+    }
+    let lost: Vec<&str> = net_tokens
+        .keys()
+        .filter(|number| !library_pads.contains(*number))
+        .map(String::as_str)
+        .collect();
+    if !lost.is_empty() {
+        bail!(
+            "pad(s) {} carry a net or pin and are not in {} any more",
+            lost.join(", "),
+            footprint.library_id
+        );
+    }
+
+    // The edits: each group goes where the first child it replaces stood.
+    let lines = |texts: &[String]| -> String {
+        texts
+            .iter()
+            .map(|text| format!("\n{indent}{text}"))
+            .collect()
+    };
+    let absolute = |range: &(usize, usize)| {
+        let (from, to) = with_its_line(text, range.0, range.1);
+        (footprint.start + from, footprint.start + to)
+    };
+    let before_closing = || {
+        let close = text.len() - 1;
+        match text[..close].rfind('\n') {
+            Some(newline)
+                if text[newline + 1..close]
+                    .chars()
+                    .all(|c| c == ' ' || c == '\t') =>
+            {
+                footprint.start + newline
+            }
+            _ => footprint.start + close,
+        }
+    };
+    let place =
+        |old: Vec<(usize, usize)>, new: String, fallback: usize, edits: &mut Vec<SexpEdit>| {
+            let mut old = old.into_iter();
+            match old.next() {
+                Some((from, to)) => edits.push(SexpEdit::replace(from, to, new)),
+                None if !new.is_empty() => edits.push(SexpEdit::insert(fallback, new)),
+                None => {}
+            }
+            for (from, to) in old {
+                edits.push(SexpEdit::delete(from, to));
+            }
+        };
+
+    let old_heading: Vec<(usize, usize)> = children
+        .iter()
+        .filter(|range| matches!(block_head(child(range)), "descr" | "tags"))
+        .map(absolute)
+        .collect();
+    let old_body: Vec<(usize, usize)> = children
+        .iter()
+        .filter(|range| {
+            let head = block_head(child(range));
+            REPLACED_CHILDREN.contains(&head) && !matches!(head, "descr" | "tags")
+        })
+        .map(absolute)
+        .collect();
+    let old_models: Vec<(usize, usize)> = children
+        .iter()
+        .filter(|range| block_head(child(range)) == "model")
+        .map(absolute)
+        .collect();
+    // Ahead of what closes a footprint: its embedded fonts and its models.
+    let body_fallback = children
+        .iter()
+        .find(|range| matches!(block_head(child(range)), "embedded_fonts" | "model"))
+        .map(|range| absolute(range).0)
+        .unwrap_or_else(before_closing);
+
+    let mut edits = Vec::new();
+    if old_heading.is_empty() {
+        // No place of their own: the description and tags lead the body.
+        let mut all = heading;
+        all.append(&mut body);
+        body = all;
+    } else {
+        place(old_heading, lines(&heading), body_fallback, &mut edits);
+    }
+    place(old_body, lines(&body), body_fallback, &mut edits);
+    if selection.reset_3d_models {
+        place(old_models, lines(&models), before_closing(), &mut edits);
+    }
+    plan.edits.append(&mut edits);
+    plan.changes.push(json!({
+        "reference": footprint.reference,
+        "library_id": footprint.library_id,
+        "pads_before": pads_before,
+        "pads_after": pads_after,
+        "graphics_before": graphics_before,
+        "graphics_after": graphics_after,
+        // Which footprint and where, not its text: KiCad's live board text
+        // and its saved file write the same footprint differently (a file
+        // header per footprint, angles), and both must plan alike.
+        "placed": children
+            .iter()
+            .map(child)
+            .filter(|block| matches!(block_head(block), "uuid" | "at"))
+            .map(|block| block.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join(" "),
+        "library": short_hash(library),
+    }));
+    Ok(())
+}
+
+pub(crate) fn replace_tool() -> ToolDef {
+    tool!(
+        "replace_footprints_from_library",
+        "After a library footprint was edited: rewrite the footprints placed from it as copies of \
+         the library file as it is now, in one call. Names the footprints by `references`, \
+         `library_ids` (Library:Footprint), or both. The library gives description and tags, \
+         pads (with their fabrication properties, zone connection, margins and custom shapes), \
+         graphics and texts, the footprint's own overrides, how it is mounted, and with \
+         reset_3d_models its 3D models; the placed footprint keeps its position, rotation, lock, \
+         symbol link, fields and where they stand, pad nets, its DNP and exclusion flags, and its \
+         3D models. The library's text is written into the saved board file, so the copy is \
+         exact where an IPC placement is not. Refuses, changing nothing, when a named footprint \
+         is on the back side, holds a zone, group or text box, has a net on a pad its library \
+         footprint no longer has, or its library cannot be read. Defaults to a dry run; apply \
+         requires its plan revision. The apply saves the open board, edits the saved file and \
+         has KiCad revert to it: unsaved edits are saved and KiCad's undo history ends. With no \
+         KiCad holding the board, the file alone is edited.",
+        json!({
+            "type": "object",
+            "properties": {
+                "board": {
+                    "type": "string",
+                    "description": ".kicad_pcb path, open in KiCad or closed"
+                },
+                "references": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Exact reference designators to replace"
+                },
+                "library_ids": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Replace every footprint placed from these Library:Footprint ids"
+                },
+                "reset_3d_models": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Take the 3D models from the library instead of keeping the placed footprint's"
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Plan and report without changing anything"
+                },
+                "expected_plan_revision": {
+                    "type": "string",
+                    "description": "Required for apply; the revision the latest dry run returned"
+                }
+            },
+            "required": ["board"],
+            "additionalProperties": false
+        }),
+        |args, ctx| async move { handle_replace_footprints_from_library(args, ctx).await }
+    )
+    .with_board_access(BoardAccess::LivePreferredWithFallback)
+}
+
+async fn handle_replace_footprints_from_library(
+    args: &Value,
+    ctx: &ToolContext,
+) -> Result<CallToolResult> {
+    let common = match parse_common_args(args)? {
+        Ok(common) => common,
+        Err(result) => return Ok(result),
+    };
+    let library_ids = match &args["library_ids"] {
+        Value::Null => None,
+        Value::Array(items) => {
+            let mut set = BTreeSet::new();
+            for item in items {
+                match item.as_str().map(str::trim) {
+                    Some(id) if id.contains(':') => {
+                        set.insert(id.to_string());
+                    }
+                    _ => {
+                        return Ok(invalid_argument(
+                            "library_ids",
+                            "every entry must be a Library:Footprint id",
+                        ))
+                    }
+                }
+            }
+            (!set.is_empty()).then_some(set)
+        }
+        _ => {
+            return Ok(invalid_argument(
+                "library_ids",
+                "must be an array of Library:Footprint ids",
+            ))
+        }
+    };
+    if common.references.is_none() && library_ids.is_none() {
+        return Ok(invalid_argument(
+            "references",
+            "name the footprints by `references`, `library_ids`, or both: this tool rewrites \
+             only the footprints it is pointed at",
+        ));
+    }
+    let reset_3d_models = args["reset_3d_models"].as_bool().unwrap_or(false);
+    let board_path = common.board.clone();
+    let references = common.references.clone();
+    let planner: Planner = Arc::new(move |board: &str| {
+        let resolve = |library_id: &str| {
+            crate::tools::pcb_components::resolve_footprint_source(library_id, &board_path)
+        };
+        let selection = ReplaceSelection {
+            references: references.as_ref(),
+            library_ids: library_ids.as_ref(),
+            reset_3d_models,
+        };
+        plan_replacement(board, &selection, &resolve, &|| {
+            uuid::Uuid::new_v4().to_string()
+        })
+    });
+    run_saved_board_edit(ctx, common, "replace_footprints_from_library", planner).await
+}
+
 // ─── Removing a field ───────────────────────────────────────────────────────
 
 fn plan_field_removal(
@@ -1448,5 +2196,373 @@ mod tests {
             plan_restore(&source, None, &resolve).unwrap().revision("t")
         );
         assert_ne!(all.revision("t"), all.revision("u"));
+    }
+    const LIBRARY_LED: &str = r#"(footprint "LED"
+	(version 20241229)
+	(generator "pcbnew")
+	(layer "F.Cu")
+	(descr "new description")
+	(tags "led new")
+	(property "Reference" "REF**"
+		(at 0 -3 0)
+		(layer "F.SilkS")
+		(uuid "11111111-1111-1111-1111-111111111111")
+	)
+	(attr through_hole exclude_from_bom)
+	(fp_circle
+		(center 0 0)
+		(end 0 2.5)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(layer "F.SilkS")
+		(uuid "22222222-2222-2222-2222-222222222222")
+	)
+	(fp_text user "${REFERENCE}"
+		(at 0 0 90)
+		(layer "F.Fab")
+		(uuid "33333333-3333-3333-3333-333333333333")
+	)
+	(pad "" np_thru_hole circle
+		(at 0 -2.3)
+		(size 1.5 1.5)
+		(drill 1.5)
+		(layers "*.Cu" "*.Mask")
+		(uuid "44444444-4444-4444-4444-444444444444")
+	)
+	(pad "1" thru_hole rect
+		(at -1.27 0 180)
+		(size 1.05 1.7)
+		(drill 0.75)
+		(property pad_prop_heatsink)
+		(layers "*.Cu" "*.Mask")
+		(uuid "55555555-5555-5555-5555-555555555555")
+	)
+	(pad "2" thru_hole oval
+		(at 1.27 0)
+		(size 1.05 1.7)
+		(drill 0.75)
+		(layers "*.Cu" "*.Mask")
+		(uuid "66666666-6666-6666-6666-666666666666")
+	)
+	(embedded_fonts no)
+	(model "${KIPRJMOD}/new.step"
+		(offset
+			(xyz 0 0 0)
+		)
+	)
+)
+"#;
+
+    /// D1 as an older library drew it, turned 90°: no peg hole, a narrower
+    /// pad, a DNP mark and a board-level 3D model.
+    const BOARD_LED: &str = r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(footprint "Lib:LED"
+		(layer "F.Cu")
+		(uuid "00000000-0000-0000-0000-0000000000a1")
+		(at 50 60 90)
+		(descr "old description")
+		(property "Reference" "D1"
+			(at 0 -4.075 90)
+			(layer "F.SilkS")
+			(uuid "00000000-0000-0000-0000-0000000000a2")
+		)
+		(property "LCSC" "C1"
+			(at 0 0 90)
+			(layer "F.Fab")
+			(hide yes)
+			(uuid "00000000-0000-0000-0000-0000000000a3")
+		)
+		(path "/aaaa/bbbb")
+		(attr through_hole dnp)
+		(fp_circle
+			(center 0 0)
+			(end 2 0)
+			(stroke
+				(width 0.12)
+				(type default)
+			)
+			(layer "F.SilkS")
+			(uuid "00000000-0000-0000-0000-0000000000a4")
+		)
+		(pad "1" thru_hole rect
+			(at -1.27 0 270)
+			(size 0.9 1.7)
+			(drill 0.75)
+			(layers "*.Cu" "*.Mask")
+			(net "GND")
+			(pinfunction "K")
+			(pintype "passive")
+			(uuid "00000000-0000-0000-0000-0000000000a5")
+		)
+		(pad "2" thru_hole oval
+			(at 1.27 0 90)
+			(size 0.9 1.7)
+			(drill 0.75)
+			(layers "*.Cu" "*.Mask")
+			(net "+5V")
+			(uuid "00000000-0000-0000-0000-0000000000a6")
+		)
+		(embedded_fonts no)
+		(model "${KIPRJMOD}/board.step"
+			(offset
+				(xyz 0 0 1)
+			)
+		)
+	)
+	(footprint "Lib:Other"
+		(layer "F.Cu")
+		(uuid "00000000-0000-0000-0000-0000000000b1")
+		(at 10 10)
+		(property "Reference" "R1"
+			(at 0 0 0)
+			(layer "F.SilkS")
+			(uuid "00000000-0000-0000-0000-0000000000b2")
+		)
+		(attr smd)
+	)
+)
+"#;
+
+    fn numbered_uuids() -> impl Fn() -> String {
+        let counter = std::cell::Cell::new(0u32);
+        move || {
+            counter.set(counter.get() + 1);
+            format!("99999999-0000-0000-0000-{:012}", counter.get())
+        }
+    }
+
+    fn replace_led(board: &str, library: &str, reset_3d_models: bool) -> FilePlan {
+        let references: BTreeSet<String> = ["D1".to_string()].into();
+        let selection = ReplaceSelection {
+            references: Some(&references),
+            library_ids: None,
+            reset_3d_models,
+        };
+        let library = library.to_string();
+        let resolve = move |library_id: &str| match library_id {
+            "Lib:LED" => Ok(library.clone()),
+            other => bail!("no library footprint {other}"),
+        };
+        plan_replacement(board, &selection, &resolve, &numbered_uuids()).unwrap()
+    }
+
+    #[test]
+    fn replacement_writes_the_library_copy_and_keeps_what_is_the_instances() {
+        let plan = replace_led(BOARD_LED, LIBRARY_LED, false);
+        assert!(!plan.conflict, "{:#?}", plan.diagnostics);
+        assert!(plan.repeats);
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0]["pads_before"], 2);
+        assert_eq!(plan.changes[0]["pads_after"], 3);
+        let updated = applied(BOARD_LED, plan);
+        let root = konnect_sexp::parse_sexp(&updated).expect("the edited board parses");
+        let led = root.find_all("footprint")[0];
+
+        // The library's content, turned with the footprint.
+        assert_eq!(led.find_all("pad").len(), 3);
+        assert!(updated.contains("(descr \"new description\")"));
+        assert!(updated.contains("(tags \"led new\")"));
+        assert!(!updated.contains("old description"));
+        assert!(
+            updated.contains("(at 0 -2.3 90)"),
+            "the peg hole turns with the footprint"
+        );
+        assert!(
+            updated.contains("(at -1.27 0 -90)"),
+            "180 + 90 is written as -90"
+        );
+        assert!(updated.contains("(at 1.27 0 90)"));
+        assert!(updated.contains("(size 1.05 1.7)") && !updated.contains("(size 0.9 1.7)"));
+        assert!(updated.contains("(property pad_prop_heatsink)"));
+        assert!(updated.contains("(end 0 2.5)") && !updated.contains("(end 2 0)"));
+        assert!(updated.contains("(at 0 0 180)"), "the user text turns too");
+        assert!(updated.contains("(type solid)"));
+
+        // The instance's own.
+        assert!(updated.contains("(at 50 60 90)"));
+        assert!(updated.contains("(uuid \"00000000-0000-0000-0000-0000000000a1\")"));
+        assert!(updated.contains("(property \"Reference\" \"D1\"\n\t\t\t(at 0 -4.075 90)"));
+        assert!(updated.contains("(property \"LCSC\" \"C1\""));
+        assert!(updated.contains("(path \"/aaaa/bbbb\")"));
+        assert!(updated
+            .contains("(net \"GND\")\n\t\t\t(pinfunction \"K\")\n\t\t\t(pintype \"passive\")"));
+        assert!(updated.contains("(net \"+5V\")"));
+        // Mounting from the library, the DNP mark from the board, the
+        // library's BOM exclusion not taken.
+        assert!(updated.contains("(attr through_hole dnp)"));
+        assert!(updated.contains("board.step") && !updated.contains("new.step"));
+
+        // No uuid of the library file or of a removed item is on the board,
+        // and none repeats.
+        for stale in [
+            "22222222",
+            "44444444",
+            "55555555",
+            "0000000000a4",
+            "0000000000a5",
+        ] {
+            assert!(!updated.contains(stale), "{stale} survived");
+        }
+        let mut uuids: Vec<&str> = updated
+            .match_indices("(uuid \"")
+            .map(|(at, _)| &updated[at + 7..at + 43])
+            .collect();
+        let count = uuids.len();
+        uuids.sort_unstable();
+        uuids.dedup();
+        assert_eq!(uuids.len(), count, "a uuid repeats");
+
+        // The other footprint is untouched, and the order KiCad expects holds.
+        assert!(updated.contains("(footprint \"Lib:Other\"\n\t\t(layer \"F.Cu\")"));
+        let position = |needle: &str| updated.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(position("(attr through_hole dnp)") < position("(fp_circle"));
+        assert!(position("(pad \"2\"") < position("(embedded_fonts no)"));
+        assert!(position("(embedded_fonts no)") < position("(model "));
+    }
+
+    #[test]
+    fn replacement_takes_the_librarys_models_only_on_request() {
+        let updated = applied(BOARD_LED, replace_led(BOARD_LED, LIBRARY_LED, true));
+        assert!(konnect_sexp::parse_sexp(&updated).is_ok());
+        assert!(updated.contains("new.step") && !updated.contains("board.step"));
+    }
+
+    #[test]
+    fn replacement_refuses_what_it_cannot_carry_and_changes_nothing() {
+        // A net on a pad the library no longer has.
+        let library = LIBRARY_LED.replace("(pad \"2\" thru_hole oval", "(pad \"3\" thru_hole oval");
+        let plan = replace_led(BOARD_LED, &library, false);
+        assert!(plan.conflict && plan.edits.is_empty() && plan.changes.is_empty());
+        assert!(plan.diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pad(s) 2 carry a net"));
+
+        // The back side.
+        let back = BOARD_LED.replacen("(layer \"F.Cu\")", "(layer \"B.Cu\")", 1);
+        let plan = replace_led(&back, LIBRARY_LED, false);
+        assert!(plan.conflict && plan.edits.is_empty());
+        assert!(plan.diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("B.Cu"));
+
+        // Content this rewrite does not know.
+        let zoned = LIBRARY_LED.replace(
+            "\t(embedded_fonts no)",
+            "\t(zone (net 0))\n\t(embedded_fonts no)",
+        );
+        let plan = replace_led(BOARD_LED, &zoned, false);
+        assert!(plan.conflict && plan.edits.is_empty());
+        assert!(plan.diagnostics[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("'zone'"));
+
+        // A reference that is not on the board.
+        let references: BTreeSet<String> = ["D9".to_string()].into();
+        let selection = ReplaceSelection {
+            references: Some(&references),
+            library_ids: None,
+            reset_3d_models: false,
+        };
+        let plan = plan_replacement(
+            BOARD_LED,
+            &selection,
+            &|_| Ok(LIBRARY_LED.to_string()),
+            &numbered_uuids(),
+        )
+        .unwrap();
+        assert!(plan.conflict);
+        assert_eq!(plan.diagnostics[0]["code"], "reference_not_found");
+    }
+
+    #[test]
+    fn replacement_selects_by_library_id_and_its_revision_follows_both_sides() {
+        let ids: BTreeSet<String> = ["Lib:LED".to_string()].into();
+        let selection = ReplaceSelection {
+            references: None,
+            library_ids: Some(&ids),
+            reset_3d_models: false,
+        };
+        let plan_with = |board: &str, library: &str| {
+            let library = library.to_string();
+            plan_replacement(
+                board,
+                &selection,
+                &move |_| Ok(library.clone()),
+                &numbered_uuids(),
+            )
+            .unwrap()
+        };
+        let plan = plan_with(BOARD_LED, LIBRARY_LED);
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0]["reference"], "D1");
+        let revision = plan.revision("t");
+        // New uuids do not change the revision; the library and the board do.
+        assert_eq!(revision, plan_with(BOARD_LED, LIBRARY_LED).revision("t"));
+        assert_ne!(
+            revision,
+            plan_with(BOARD_LED, &LIBRARY_LED.replace("1.05", "1.1")).revision("t")
+        );
+        assert_ne!(
+            revision,
+            plan_with(
+                &BOARD_LED.replace("(at 50 60 90)", "(at 51 60 90)"),
+                LIBRARY_LED
+            )
+            .revision("t")
+        );
+    }
+
+    #[test]
+    fn the_live_boards_footprint_header_does_not_change_the_plan() {
+        // SaveDocumentToString writes (version …) (generator …) into every
+        // footprint; the saved file has none. Both must plan alike, or an
+        // apply planned on the live board is refused on the file.
+        let live = BOARD_LED.replacen(
+            "(footprint \"Lib:LED\"\n\t\t(layer \"F.Cu\")",
+            "(footprint \"Lib:LED\"\n\t\t(version 20260206)\n\t\t(generator \"pcbnew\")\n\t\t(generator_version \"10.0\")\n\t\t(layer \"F.Cu\")",
+            1,
+        );
+        assert_ne!(live, BOARD_LED);
+        let on_live = replace_led(&live, LIBRARY_LED, false);
+        let on_file = replace_led(BOARD_LED, LIBRARY_LED, false);
+        assert!(!on_live.conflict, "{:#?}", on_live.diagnostics);
+        assert_eq!(on_live.revision("t"), on_file.revision("t"));
+    }
+
+    #[test]
+    fn angles_and_attributes_are_written_as_kicad_writes_them() {
+        assert_eq!(turned_at("(at 1 2)", 0.0).unwrap(), "(at 1 2)");
+        assert_eq!(turned_at("(at 1 2)", 90.0).unwrap(), "(at 1 2 90)");
+        assert_eq!(turned_at("(at 1 2 180)", 90.0).unwrap(), "(at 1 2 -90)");
+        assert_eq!(turned_at("(at 1 2 90)", -90.0).unwrap(), "(at 1 2)");
+        assert_eq!(
+            turned_at("(at 0 0 90 unlocked)", 90.0).unwrap(),
+            "(at 0 0 180 unlocked)"
+        );
+        assert!(turned_at("(size 1 2)", 0.0).is_err());
+
+        assert_eq!(
+            merged_attr(
+                Some("(attr smd exclude_from_bom)"),
+                Some("(attr through_hole dnp board_only)")
+            ),
+            Some("(attr smd board_only dnp)".to_string())
+        );
+        assert_eq!(
+            merged_attr(Some("(attr smd allow_missing_courtyard)"), None),
+            Some("(attr smd allow_missing_courtyard)".to_string())
+        );
+        assert_eq!(
+            merged_attr(None, Some("(attr exclude_from_pos_files)")),
+            Some("(attr exclude_from_pos_files)".to_string())
+        );
+        assert_eq!(merged_attr(None, None), None);
     }
 }

@@ -33,8 +33,18 @@ Always call `get_active_toolsets()` first to see what is already loaded.
 ## Refresh Placed Footprints
 
 Editing a `.kicad_mod` library file does not change copies already embedded on a
-board. After a library edit, call `update_footprints_from_library`; it is Konnect's
-MCP equivalent of KiCad **Tools → Update Footprints from Library**.
+board. After a library edit, call `replace_footprints_from_library` (library
+toolset) with the edited footprint's `library_ids`: it writes the library file's
+own text into the saved board for every footprint placed from it, so the copies
+are exact (pad fabrication properties, zone connection, margins and custom pad
+shapes included), and keeps each placed footprint's position, rotation, lock,
+symbol link, fields, pad nets, DNP and exclusion flags and 3D models. It works on
+a board open in KiCad (the board is saved, its file edited, and KiCad reverts to
+it, which ends KiCad's undo history) and on a closed one. It refuses a footprint
+on the back side or holding a zone, group or text box; for those, and where one
+undo step matters more than an exact copy, `update_footprints_from_library` goes
+through KiCad's IPC API instead, the MCP equivalent of KiCad **Tools → Update
+Footprints from Library**.
 
 This operation is not `update_pcb_from_schematic`. Schematic sync updates
 schematic-owned fields while preserving artwork. Library refresh replaces supported
