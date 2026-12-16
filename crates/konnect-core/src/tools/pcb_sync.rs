@@ -360,6 +360,11 @@ struct SyncPlan {
     /// identity.
     #[serde(skip)]
     warnings: Vec<SyncDiagnostic>,
+    /// Whether the response carries every change with its pad nets and
+    /// symbol fields (`detail: "full"`) or the short listing. Set by the
+    /// handler; not part of the plan's identity.
+    #[serde(skip)]
+    full_changes: bool,
 }
 
 /// What added footprints were staged beside (#688).
@@ -451,6 +456,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
         .as_bool()
         .unwrap_or(false);
     let restore_pad_data = args["restore_pad_data"].as_bool().unwrap_or(false);
+    let full_changes = args["detail"].as_str() == Some("full");
     let expected_revision = args["expected_plan_revision"].as_str().map(str::to_string);
     if !dry_run && expected_revision.is_none() {
         return Ok(CallToolResult::error_kind(
@@ -535,6 +541,7 @@ pub(crate) async fn handle_update_pcb_from_schematic(
                 allow_routed_pad_net_changes,
             );
             plan.staging = Some(snapshot.staging.clone());
+            plan.full_changes = full_changes;
             let (prepared, unprepared) = prepare_additions(&library_board, &plan);
             // Everything that would fail the apply is found here, so `ready`
             // means ready: each footprint that cannot be prepared, named with
@@ -686,6 +693,44 @@ async fn with_pad_data_restore(
     CallToolResult::json(&body)
 }
 
+/// How many changes the short listing names.
+const LISTED_CHANGES: usize = 60;
+
+/// The response's `changes`: each one whole for `detail: "full"`, otherwise
+/// the first [`LISTED_CHANGES`] by kind, reference and value, with the
+/// footprint and staged position of an addition.
+fn listed_changes(plan: &SyncPlan) -> serde_json::Value {
+    if plan.full_changes {
+        return serde_json::json!(plan.changes);
+    }
+    plan.changes
+        .iter()
+        .take(LISTED_CHANGES)
+        .map(|change| match change {
+            PlannedChange::Add {
+                reference,
+                value,
+                footprint_id,
+                position,
+                ..
+            } => serde_json::json!({
+                "kind": "add",
+                "reference": reference,
+                "value": value,
+                "footprint_id": footprint_id,
+                "position": position,
+            }),
+            PlannedChange::Update {
+                reference, value, ..
+            } => serde_json::json!({
+                "kind": "update",
+                "reference": reference,
+                "value": value,
+            }),
+        })
+        .collect()
+}
+
 fn sync_response(
     plan: &SyncPlan,
     status: &str,
@@ -708,7 +753,16 @@ fn sync_response(
             "unassigned_footprint": plan.counts.unassigned_footprint,
             "conflicts": plan.counts.conflicts
         },
-        "changes": plan.changes,
+        // Every change in full only on request: a board-wide sync answered
+        // with over 100 000 characters of pad nets and symbol fields, more
+        // than a client reads inline. The counts in `coverage` and the plan
+        // revision cover them all either way.
+        "changes": listed_changes(plan),
+        "changes_omitted": if plan.full_changes {
+            0
+        } else {
+            plan.changes.len().saturating_sub(LISTED_CHANGES)
+        },
         "diagnostics": plan.diagnostics,
         // Not conflicts: what the apply drops because KiCad's IPC API cannot
         // carry it (pad fabrication properties), so the caller can restore it.
@@ -1197,6 +1251,7 @@ fn plan_sync_with(
         // Set by the handler from the snapshot this plan was made against.
         staging: None,
         warnings: routed_pad_changes,
+        full_changes: false,
     }
 }
 
@@ -5581,6 +5636,42 @@ mod tests {
         }
     }
 
+    /// A board-wide sync listed every change with its pad nets and symbol
+    /// fields, over 100 000 characters. The short listing is the default and
+    /// counts what it leaves out; `detail: "full"` gives every change whole.
+    #[test]
+    fn the_response_lists_changes_briefly_unless_asked_for_all() {
+        let changes: Vec<PlannedChange> = (0..LISTED_CHANGES + 5)
+            .map(|index| planned_add(&format!("R{index}"), "Lib:R", &["1", "2"]))
+            .collect();
+        let mut plan = plan_adding(changes);
+        let body = |plan: &SyncPlan| -> serde_json::Value {
+            match &sync_response(plan, "ready", 1, false).content[0] {
+                ToolContent::Text { text } => serde_json::from_str(text).unwrap(),
+                other => panic!("expected text content, got {other:?}"),
+            }
+        };
+
+        let brief = body(&plan);
+        assert_eq!(brief["changes"].as_array().unwrap().len(), LISTED_CHANGES);
+        assert_eq!(brief["changes_omitted"], 5);
+        assert_eq!(brief["changes"][0]["kind"], "add");
+        assert_eq!(brief["changes"][0]["reference"], "R0");
+        assert_eq!(brief["changes"][0]["footprint_id"], "Lib:R");
+        assert!(brief["changes"][0]["position"].is_object());
+        assert!(brief["changes"][0].get("pad_nets").is_none());
+
+        plan.full_changes = true;
+        let full = body(&plan);
+        assert_eq!(
+            full["changes"].as_array().unwrap().len(),
+            LISTED_CHANGES + 5
+        );
+        assert_eq!(full["changes_omitted"], 0);
+        assert_eq!(full["changes"][0]["pad_nets"]["1"], "R0-1");
+        assert_eq!(brief["plan_revision"], full["plan_revision"]);
+    }
+
     /// KiCad's IPC `Pad` carries no fabrication property, so an update drops
     /// it: each updated footprint whose saved pads have one is named, and only
     /// those (a reference is matched whole, so U1 does not pick up U10).
@@ -5630,6 +5721,7 @@ mod tests {
             zones_to_refill: BTreeSet::new(),
             staging: None,
             warnings: Vec::new(),
+            full_changes: false,
         }
     }
 
