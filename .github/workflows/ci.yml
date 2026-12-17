@@ -22,13 +22,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
-      # One platform's failure must not hide the others' results: since
-      # 2026-12-15 the Windows runner fails in install-action before a line
-      # is compiled (bash startup, actions/partner-runner-images#169), and
-      # with fail-fast that cancelled the Linux and macOS tests too.
+      # One platform's failure must not hide the others' results.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Windows is switched off on this fork for now: since 2026-12-15 its
+        # runner fails in install-action before a line is compiled (bash
+        # startup, actions/partner-runner-images#169), and the fork is used
+        # on macOS. To bring it back, add windows-latest here and set the
+        # viewer job below back to windows-latest. Until then the Windows
+        # code paths are compiled nowhere.
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -94,7 +97,9 @@ jobs:
   # omit a missing viewer binary without failing.
   viewer:
     name: Schematic viewer
-    runs-on: windows-latest
+    # On macOS while the fork's Windows jobs are switched off (see the matrix
+    # of `check`); upstream runs it on windows-latest.
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
