@@ -170,6 +170,32 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .with_board_access(crate::tools::BoardAccess::LiveOnly),
         tool!(
+            "delete_tracks_and_vias",
+            "Delete the routing of the named nets, or of the whole board with all: true, in one \
+             KiCad undo step: straight tracks, arcs and vias, locked ones too. Zones, pads and \
+             graphics stay. Reads the board back to prove they are gone and returns how many of \
+             each net went. The way to clear a board or a net before a computed route goes in \
+             with add_tracks_and_vias. delete_trace takes one item by its UUID.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": { "type": "string", "description": "Path to .kicad_pcb file" },
+                    "nets": {
+                        "type": "array", "items": { "type": "string" }, "minItems": 1,
+                        "description": "Nets to clear (give this or all)"
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": "true clears every net's routing (give this or nets)"
+                    }
+                },
+                "required": ["board"],
+                "additionalProperties": false
+            }),
+            |args, ctx| async move { handle_delete_tracks_and_vias(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        tool!(
             "plan_specctra_ses_import",
             "Validate a Freerouting Specctra SES against its revision-bound Konnect manifest and the exact live KiCad board. Returns every track and via that would be created; never mutates or saves the board.",
             json!({
@@ -817,6 +843,53 @@ async fn handle_add_tracks_and_vias(
         "saved": false,
         "next": "save_project keeps them in the board file"
     })))
+}
+
+async fn handle_delete_tracks_and_vias(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let nets: Option<std::collections::BTreeSet<String>> = match &args["nets"] {
+        serde_json::Value::Null => None,
+        serde_json::Value::Array(items)
+            if !items.is_empty() && items.iter().all(|item| item.is_string()) =>
+        {
+            Some(
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect(),
+            )
+        }
+        _ => {
+            return Ok(crate::tools::invalid_arg(
+                "nets",
+                "must be a non-empty array of net names",
+            ))
+        }
+    };
+    if nets.is_some() == (args["all"].as_bool() == Some(true)) {
+        return Ok(crate::tools::invalid_arg(
+            "nets",
+            "give either the nets to clear or all: true",
+        ));
+    }
+    let deleted = ipc!(ctx, args, |c, document| {
+        match c.delete_tracks_and_vias_in(document, nets.as_ref()) {
+            Ok(deleted) => Ok(Ok(deleted)),
+            Err(error) => Ok(Err(format!("{error:#}"))),
+        }
+    });
+    Ok(match deleted {
+        Ok(by_net) => CallToolResult::json(&json!({
+            "deleted": by_net.values().sum::<usize>(),
+            "by_net": by_net,
+            "source": "ipc",
+            "saved": false,
+            "next": "save_project keeps the board file in step"
+        })),
+        Err(message) => CallToolResult::error(format!("Tracks and vias not deleted: {message}")),
+    })
 }
 
 fn extension_is(path: &Path, expected: &str) -> bool {
@@ -4110,6 +4183,116 @@ mod route_pad_to_pad_tests {
             result.content
         );
         assert!(tracks.lock().unwrap().is_empty());
+    }
+}
+
+/// `delete_tracks_and_vias` clears nets in one request, or refuses before it.
+#[cfg(test)]
+mod delete_tracks_and_vias_tests {
+    use super::*;
+    use crate::tools::pcb_board::board_mock::{ctx_talking_to, spawn_kicad_holding_board};
+    use konnect_ipc::gen::kiapi;
+    use std::sync::{Arc, Mutex};
+
+    /// One track on GND, one on VCC and a via on GND; the ids deleted so far.
+    async fn run(args: serde_json::Value) -> (CallToolResult, Vec<Vec<String>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b.kicad_pcb");
+        std::fs::write(&path, "(kicad_pcb (version 20260206))").unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+        let seen = requests.clone();
+        let server = spawn_kicad_holding_board(&path, move |command| {
+            let id = |value: &str| {
+                Some(kiapi::common::types::Kiid {
+                    value: value.to_string(),
+                })
+            };
+            if command.type_url.ends_with("GetItems") {
+                let request =
+                    kiapi::common::commands::GetItems::decode(command.value.as_slice()).unwrap();
+                let gone: Vec<String> = seen.lock().unwrap().concat();
+                let mut items = Vec::new();
+                let trace = kiapi::common::types::KiCadObjectType::KotPcbTrace as i32;
+                let via = kiapi::common::types::KiCadObjectType::KotPcbVia as i32;
+                for (name, net) in [("t1", "GND"), ("t2", "VCC")] {
+                    if request.types.contains(&trace) && !gone.contains(&name.to_string()) {
+                        items.push(konnect_ipc::builders::pack_any(
+                            &kiapi::board::types::Track {
+                                id: id(name),
+                                net: Some(konnect_ipc::builders::net(net, 1)),
+                                ..Default::default()
+                            },
+                            "kiapi.board.types.Track",
+                        ));
+                    }
+                }
+                if request.types.contains(&via) && !gone.contains(&"v1".to_string()) {
+                    items.push(konnect_ipc::builders::pack_any(
+                        &kiapi::board::types::Via {
+                            id: id("v1"),
+                            net: Some(konnect_ipc::builders::net("GND", 1)),
+                            ..Default::default()
+                        },
+                        "kiapi.board.types.Via",
+                    ));
+                }
+                return Some(konnect_ipc::builders::pack_any(
+                    &kiapi::common::commands::GetItemsResponse {
+                        header: None,
+                        status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                        items,
+                    },
+                    "kiapi.common.commands.GetItemsResponse",
+                ));
+            }
+            if command.type_url.ends_with("DeleteItems") {
+                let request =
+                    kiapi::common::commands::DeleteItems::decode(command.value.as_slice()).unwrap();
+                seen.lock()
+                    .unwrap()
+                    .push(request.item_ids.into_iter().map(|id| id.value).collect());
+                return Some(konnect_ipc::builders::pack_any(
+                    &kiapi::common::commands::DeleteItemsResponse {
+                        header: None,
+                        status: kiapi::common::types::ItemRequestStatus::IrsOk as i32,
+                        deleted_items: vec![],
+                    },
+                    "kiapi.common.commands.DeleteItemsResponse",
+                ));
+            }
+            None
+        });
+        let ctx = ctx_talking_to(server.address().to_string());
+        let mut args = args;
+        args["board"] = json!(path);
+        let result = handle_delete_tracks_and_vias(&args, &ctx).await.unwrap();
+        let requests = requests.lock().unwrap().clone();
+        (result, requests)
+    }
+
+    #[tokio::test]
+    async fn a_net_or_the_whole_board_goes_in_one_request() {
+        let (result, requests) = run(json!({ "nets": ["GND"] })).await;
+        assert!(!result.is_error, "{:?}", result.content);
+        assert_eq!(requests, vec![vec!["t1".to_string(), "v1".to_string()]]);
+        let (result, requests) = run(json!({ "all": true })).await;
+        assert!(!result.is_error, "{:?}", result.content);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].len(), 3);
+    }
+
+    #[tokio::test]
+    async fn an_unrouted_net_or_an_unclear_scope_deletes_nothing() {
+        for args in [
+            json!({ "nets": ["GND", "+1V0"] }),
+            json!({}),
+            json!({ "nets": [] }),
+            json!({ "nets": ["GND"], "all": true }),
+        ] {
+            let (result, requests) = run(args.clone()).await;
+            assert!(result.is_error, "{args}");
+            assert!(requests.is_empty(), "{args}");
+        }
     }
 }
 

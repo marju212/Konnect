@@ -13,7 +13,7 @@ use crate::types::*;
 use anyhow::{Context, Result};
 // NNG SetOpt trait is brought in scope automatically by the nng crate's prelude
 use prost::Message;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
@@ -3085,6 +3085,64 @@ impl KiCadIpcClient {
             );
         }
         Ok(Some(track))
+    }
+
+    /// Delete every straight track, arc and via of the board `document`, or
+    /// those on the nets in `nets`, in one `DeleteItems`, then read the board
+    /// back to prove they are gone. A net with none of them is refused before
+    /// anything is deleted. Returns how many of each net went.
+    pub fn delete_tracks_and_vias_in(
+        &self,
+        document: kiapi::common::types::DocumentSpecifier,
+        nets: Option<&BTreeSet<String>>,
+    ) -> Result<BTreeMap<String, usize>> {
+        let routing = |document: kiapi::common::types::DocumentSpecifier| -> Result<BTreeMap<String, String>> {
+            use kiapi::board::types::{Arc, Track, Via};
+            use kiapi::common::types::KiCadObjectType as Kind;
+            let mut found = BTreeMap::new();
+            // KOT_PCB_TRACE is a family selector and may bring the others with
+            // it, so an id is kept once whichever query it came from.
+            for kind in [Kind::KotPcbTrace, Kind::KotPcbArc, Kind::KotPcbVia] {
+                for item in self.get_items_in(document.clone(), kind)? {
+                    let (id, net) = if let Some(track) =
+                        decode_as::<Track>(&item, "kiapi.board.types.Track")
+                    {
+                        (track.id, track.net)
+                    } else if let Some(arc) = decode_as::<Arc>(&item, "kiapi.board.types.Arc") {
+                        (arc.id, arc.net)
+                    } else if let Some(via) = decode_as::<Via>(&item, "kiapi.board.types.Via") {
+                        (via.id, via.net)
+                    } else {
+                        continue;
+                    };
+                    let net = net.map(|net| net.name).unwrap_or_default();
+                    if let Some(id) = id.filter(|_| nets.is_none_or(|nets| nets.contains(&net))) {
+                        found.insert(id.value, net);
+                    }
+                }
+            }
+            Ok(found)
+        };
+        let chosen = routing(document.clone())?;
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for net in chosen.values() {
+            *counts.entry(net.clone()).or_default() += 1;
+        }
+        if let Some(bare) = nets.and_then(|nets| nets.iter().find(|net| !counts.contains_key(*net)))
+        {
+            anyhow::bail!("net '{bare}' has no track or via on the board; nothing was deleted");
+        }
+        self.delete_items_in(document.clone(), chosen.into_keys().collect())?;
+        let left = routing(document).context(
+            "KiCad accepted the deletion but the read-back failed; it may have committed",
+        )?;
+        if !left.is_empty() {
+            anyhow::bail!(
+                "KiCad accepted the deletion but still reports {} of the tracks and vias",
+                left.len()
+            );
+        }
+        Ok(counts)
     }
 
     /// Set the IPC-4761 protection of vias on the board `document`: every via,
