@@ -244,6 +244,39 @@ pub(crate) fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_set_board_stackup(args, ctx).await }
         )
         .with_board_access(BoardAccess::LivePreferredWithFallback),
+        tool!(
+            "set_board_title_block",
+            "Set the title, date, revision and company of the board's title block (KiCad's Page \
+             Settings); the Gerber job file takes the revision from it. Fields left out and the \
+             comments stay; an empty text clears a field. Defaults to a dry run; apply requires \
+             its plan revision. The apply saves the open board, edits the saved file and has \
+             KiCad revert to it: unsaved edits are saved and KiCad's undo history ends. With no \
+             KiCad holding the board, the file alone is edited. set_schematic_title_block does \
+             the same for a sheet.",
+            {
+                let mut properties = crate::tools::title_block::schema_properties();
+                properties["board"] = json!({
+                    "type": "string",
+                    "description": ".kicad_pcb path, open in KiCad or closed"
+                });
+                properties["dry_run"] = json!({
+                    "type": "boolean", "default": true,
+                    "description": "Plan and report without changing anything"
+                });
+                properties["expected_plan_revision"] = json!({
+                    "type": "string",
+                    "description": "Required for apply; the revision the latest dry run returned"
+                });
+                json!({
+                    "type": "object",
+                    "properties": properties,
+                    "required": ["board"],
+                    "additionalProperties": false
+                })
+            },
+            |args, ctx| async move { handle_set_board_title_block(args, ctx).await }
+        )
+        .with_board_access(BoardAccess::LivePreferredWithFallback),
     ]
 }
 
@@ -2271,6 +2304,26 @@ async fn handle_set_board_stackup(args: &Value, ctx: &ToolContext) -> Result<Cal
     };
     let planner: Planner = Arc::new(move |board: &str| plan_stackup(board, &spec));
     run_saved_board_edit(ctx, common, "set_board_stackup", planner).await
+}
+
+async fn handle_set_board_title_block(args: &Value, ctx: &ToolContext) -> Result<CallToolResult> {
+    let common = match parse_common_args(args)? {
+        Ok(common) => common,
+        Err(result) => return Ok(result),
+    };
+    let block = match crate::tools::title_block::TitleBlock::from_args(args) {
+        Ok(block) => block,
+        Err(result) => return Ok(result),
+    };
+    let planner: Planner = Arc::new(move |board: &str| {
+        let mut plan = FilePlan::default();
+        if let Some((edit, change)) = block.plan(board, "kicad_pcb")? {
+            plan.edits.push(edit);
+            plan.changes.push(json!({ "title_block": change }));
+        }
+        Ok(plan)
+    });
+    run_saved_board_edit(ctx, common, "set_board_title_block", planner).await
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **241 registered tools** + **7 always-visible meta-tools** = **248 total**
+- **243 registered tools** + **7 always-visible meta-tools** = **250 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -208,7 +208,7 @@ and Windows servers do not.
 | `fix_connectivity` | Scan for near-miss wire endpoints within `snap_tolerance` of a pin/label and snap them into place. Supports `dry_run`. |
 | `update_pcb_from_schematic` | Plan or atomically apply saved schematic hierarchy changes to the live KiCad PCB. Defaults to a non-mutating dry run; apply requires its exact plan revision. Preserves placement, routing, board-only footprints, and footprint artwork. A symbol with no footprint assigned is reported under `unassigned_footprints` and the sync proceeds for every other component. A library footprint that cannot be placed, or a connected pad its footprint does not have, makes the dry run a conflict whose diagnostics name the footprint and every part that needs it. |
 
-### `sch_hierarchy` · 14 tools
+### `sch_hierarchy` · 15 tools
 **Purpose:** Sheet files and hierarchical sheets: create a schematic file and set its page size, add/edit/move/delete/duplicate a sheet, hierarchy and page-numbering queries, import/add/edit/delete sheet pins, pin/label sync validation.
 **Source:** [`crates/konnect-core/src/tools/sch_hierarchy.rs`](crates/konnect-core/src/tools/sch_hierarchy.rs)
 
@@ -216,6 +216,7 @@ and Windows servers do not.
 |------|-------------|
 | `create_schematic` | Create a new blank `.kicad_sch` schematic file, on A4 unless another paper size is given. Use `set_schematic_page` to change it later. |
 | `set_schematic_page` | Set the sheet's paper size (A0–A5, A–E, US Letter/Legal/Ledger) and orientation. Returns the size in mm — content outside the frame still exports and still nets up, so a too-small page is a silent defect. |
+| `set_schematic_title_block` | Set a sheet's title, date, revision and company. Fields left out and the comments stay; an empty text clears a field. One call per sheet file. |
 | `add_hierarchical_sheet` | Insert a hierarchical sheet into a parent schematic, linking it to a child `.kicad_sch` file. Creates the child file if it doesn't exist, or links to an existing one (multi-instance reuse). Patches existing symbols' instance paths if the linked file already has components. |
 | `edit_sheet` | Rename, resize, reposition, or repoint (`Sheetfile`) an existing sheet. |
 | `move_sheet` | Reposition a sheet on the parent canvas without touching any other field. |
@@ -401,7 +402,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 ## Verification
 
-### `verification` · 15 tools
+### `verification` · 16 tools
 **Purpose:** DRC, design rules, layer constraints, clearance checks, KiCAD UI control. ERC lives in `sch_export` (`run_erc`), not here.
 **Source:** [`crates/konnect-core/src/tools/verification.rs`](crates/konnect-core/src/tools/verification.rs)
 
@@ -422,6 +423,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `restore_library_pad_data` | Give placed footprints back what their library footprints define and an IPC placement, move or schematic sync loses: each pad's fabrication property (heatsink, fiducial, BGA), zone connection, clearance, mask and paste margins and thermal-spoke settings, and the footprint's own overrides. Adds only what the library has and the board lacks. Dry run by default; the apply saves the open board, edits the saved file and has KiCad revert to it (undo history ends), or edits the file alone when no KiCad holds the board. |
 | `remove_footprint_fields` | Remove one named field (not Reference, Value, Datasheet or Description) from placed footprints, on every footprint or the named references. Dry run by default; the apply saves the open board, edits the saved file and has KiCad revert to it, or edits the file alone when no KiCad holds the board. |
 | `set_board_stackup` | Write the board's physical stackup: copper layers and dielectrics from top to bottom with thickness, material, εr and loss tangent, solder mask, copper finish and impedance control; the board thickness becomes the stack's sum. Replaces the whole stackup; the copper layers must be the board's own. Dry run by default; the apply saves the open board, edits the saved file and has KiCad revert to it, or edits the file alone when no KiCad holds the board. |
+| `set_board_title_block` | Set the board's title, date, revision and company; the Gerber job file takes the revision from it. Fields left out and the comments stay. Dry run by default; applied as `set_board_stackup` is. |
 
 ---
 

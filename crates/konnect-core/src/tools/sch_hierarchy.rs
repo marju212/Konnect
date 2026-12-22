@@ -80,6 +80,25 @@ pub fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_set_page(args, ctx).await }
         ),
         tool!(
+            "set_schematic_title_block",
+            "Set the title, date, revision and company of a sheet's title block (KiCad's Page \
+             Settings). Fields left out and the comments stay; an empty text clears a field. \
+             Each sheet file has a title block of its own: call it once per sheet. \
+             set_board_title_block does the same for a board.",
+            {
+                let mut properties = crate::tools::title_block::schema_properties();
+                properties["schematic"] =
+                    json!({ "type": "string", "description": "Path to .kicad_sch file" });
+                json!({
+                    "type": "object",
+                    "properties": properties,
+                    "required": ["schematic"],
+                    "additionalProperties": false
+                })
+            },
+            |args, ctx| async move { handle_set_title_block(args, ctx).await }
+        ),
+        tool!(
             "add_hierarchical_sheet",
             "Insert a hierarchical sheet into a parent schematic, linking it to a child \
              .kicad_sch file. Creates the child file (blank) if it doesn't exist yet, or \
@@ -419,6 +438,32 @@ async fn handle_set_page(
         "portrait": portrait,
         "width_mm": w,
         "height_mm": h
+    })))
+}
+
+async fn handle_set_title_block(
+    args: &serde_json::Value,
+    _ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let sch_path = get_path(args, "schematic")?;
+    let block = match crate::tools::title_block::TitleBlock::from_args(args) {
+        Ok(block) => block,
+        Err(result) => return Ok(result),
+    };
+    let content = read_consistent(&sch_path)?;
+    let changes = match block.plan(&content, "kicad_sch")? {
+        Some((edit, changes)) => {
+            let updated = konnect_sexp::writer::apply_edits(content.clone(), vec![edit]);
+            konnect_sexp::parse_sexp(&updated)
+                .map_err(|error| anyhow::anyhow!("the edited sheet would not parse: {error}"))?;
+            write_atomic_if_unchanged(&sch_path, &content, &updated)?;
+            changes
+        }
+        None => json!({}),
+    };
+    Ok(CallToolResult::json(&json!({
+        "schematic": sch_path.display().to_string(),
+        "changes": changes
     })))
 }
 
