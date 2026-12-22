@@ -196,6 +196,54 @@ pub(crate) fn tools() -> Vec<ToolDef> {
             |args, ctx| async move { handle_remove_footprint_fields(args, ctx).await }
         )
         .with_board_access(BoardAccess::LivePreferredWithFallback),
+        tool!(
+            "set_board_stackup",
+            "Write the board's physical stackup (Board Setup > Board Stackup): the copper layers \
+             and the dielectrics between them, top to bottom, with thickness, material, εr and \
+             loss tangent, the solder mask, the copper finish and impedance control. The whole \
+             stackup is replaced, and the board thickness becomes the stack's sum. The copper \
+             layers must be the board's own, in its order; layers are not added or removed. \
+             Defaults to a dry run; apply requires its plan revision. KiCad 10 does not implement \
+             UpdateBoardStackup over IPC, so the apply saves the open board, edits the saved file \
+             and has KiCad revert to it: unsaved edits are saved and KiCad's undo history ends. \
+             With no KiCad holding the board, the file alone is edited. Read it back with \
+             get_board_stackup.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": {
+                        "type": "string",
+                        "description": ".kicad_pcb path, open in KiCad or closed"
+                    },
+                    "layers": {
+                        "type": "array",
+                        "description": "Copper and dielectric layers in turn from F.Cu to B.Cu",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "copper": { "type": "string", "description": "A copper layer's name, e.g. 'In1.Cu'; leave out for a dielectric" },
+                                "dielectric": { "type": "string", "enum": ["prepreg", "core"], "description": "A dielectric's kind; leave out for copper" },
+                                "thickness_mm": { "type": "number", "exclusiveMinimum": 0, "maximum": 10 },
+                                "material": { "type": "string", "description": "Dielectric only, e.g. '3313' or 'FR4'" },
+                                "epsilon_r": { "type": "number", "minimum": 1, "description": "Dielectric only" },
+                                "loss_tangent": { "type": "number", "minimum": 0, "description": "Dielectric only" }
+                            },
+                            "required": ["thickness_mm"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "mask_thickness_mm": { "type": "number", "minimum": 0, "maximum": 1, "default": 0.01, "description": "Solder mask on each side" },
+                    "finish": { "type": "string", "default": "None", "description": "KiCad's finish name, e.g. 'ENIG' or 'HAL lead-free'" },
+                    "impedance_controlled": { "type": "boolean", "default": false },
+                    "dry_run": { "type": "boolean", "default": true, "description": "Plan and report without changing anything" },
+                    "expected_plan_revision": { "type": "string", "description": "Required for apply; the revision the latest dry run returned" }
+                },
+                "required": ["board", "layers"],
+                "additionalProperties": false
+            }),
+            |args, ctx| async move { handle_set_board_stackup(args, ctx).await }
+        )
+        .with_board_access(BoardAccess::LivePreferredWithFallback),
     ]
 }
 
@@ -1868,9 +1916,423 @@ fn plan_field_removal(
     Ok(plan)
 }
 
+// ─── Stackup ────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+enum StackLayer {
+    Copper {
+        name: String,
+        thickness: f64,
+    },
+    Dielectric {
+        kind: String,
+        thickness: f64,
+        material: Option<String>,
+        epsilon_r: Option<f64>,
+        loss_tangent: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct StackupSpec {
+    layers: Vec<StackLayer>,
+    mask_thickness: f64,
+    finish: String,
+    impedance_controlled: bool,
+}
+
+fn sexp_quote(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// A number as KiCad writes a millimetre value: at most six decimals, no
+/// trailing zeros.
+fn sexp_number(value: f64) -> String {
+    let text = format!("{value:.6}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text.is_empty() || text == "-0" {
+        "0".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+impl StackupSpec {
+    fn from_args(args: &Value) -> std::result::Result<Self, CallToolResult> {
+        let entries = match args["layers"].as_array() {
+            Some(entries) if !entries.is_empty() => entries,
+            _ => {
+                return Err(invalid_argument(
+                    "layers",
+                    "must list the layers from F.Cu to B.Cu",
+                ))
+            }
+        };
+        let mut layers = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let field = format!("layers[{index}]");
+            let thickness = match entry["thickness_mm"].as_f64() {
+                Some(value) if value.is_finite() && value > 0.0 && value <= 10.0 => value,
+                _ => {
+                    return Err(invalid_argument(
+                        &field,
+                        "thickness_mm must be above 0 and at most 10",
+                    ))
+                }
+            };
+            let property = |name: &str, least: f64| match &entry[name] {
+                Value::Null => Ok(None),
+                value => match value.as_f64() {
+                    Some(number) if number.is_finite() && number >= least => Ok(Some(number)),
+                    _ => Err(invalid_argument(
+                        &field,
+                        format!("{name} must be a number of at least {least}"),
+                    )),
+                },
+            };
+            layers.push(
+                match (entry["copper"].as_str(), entry["dielectric"].as_str()) {
+                    (Some(name), None) => {
+                        if ["material", "epsilon_r", "loss_tangent"]
+                            .iter()
+                            .any(|key| !entry[*key].is_null())
+                        {
+                            return Err(invalid_argument(
+                                &field,
+                                "a copper layer takes only thickness_mm",
+                            ));
+                        }
+                        StackLayer::Copper {
+                            name: name.to_string(),
+                            thickness,
+                        }
+                    }
+                    (None, Some(kind)) if kind == "prepreg" || kind == "core" => {
+                        StackLayer::Dielectric {
+                            kind: kind.to_string(),
+                            thickness,
+                            material: entry["material"].as_str().map(str::to_string),
+                            epsilon_r: property("epsilon_r", 1.0)?,
+                            loss_tangent: property("loss_tangent", 0.0)?,
+                        }
+                    }
+                    _ => return Err(invalid_argument(
+                        &field,
+                        "must name either 'copper' (a layer) or 'dielectric' ('prepreg' or 'core')",
+                    )),
+                },
+            );
+        }
+        let alternates = layers.len() % 2 == 1
+            && layers.iter().enumerate().all(|(index, layer)| {
+                matches!(layer, StackLayer::Copper { .. }) == (index % 2 == 0)
+            });
+        if !alternates {
+            return Err(invalid_argument(
+                "layers",
+                "copper and dielectric layers must take turns, copper first and last",
+            ));
+        }
+        let mask_thickness = match &args["mask_thickness_mm"] {
+            Value::Null => 0.01,
+            value => match value.as_f64() {
+                Some(number) if (0.0..=1.0).contains(&number) => number,
+                _ => {
+                    return Err(invalid_argument(
+                        "mask_thickness_mm",
+                        "must be between 0 and 1",
+                    ))
+                }
+            },
+        };
+        Ok(StackupSpec {
+            layers,
+            mask_thickness,
+            finish: args["finish"].as_str().unwrap_or("None").to_string(),
+            impedance_controlled: args["impedance_controlled"].as_bool().unwrap_or(false),
+        })
+    }
+
+    fn board_thickness(&self) -> f64 {
+        2.0 * self.mask_thickness
+            + self
+                .layers
+                .iter()
+                .map(|layer| match layer {
+                    StackLayer::Copper { thickness, .. }
+                    | StackLayer::Dielectric { thickness, .. } => *thickness,
+                })
+                .sum::<f64>()
+    }
+
+    fn copper_names(&self) -> Vec<&str> {
+        self.layers
+            .iter()
+            .filter_map(|layer| match layer {
+                StackLayer::Copper { name, .. } => Some(name.as_str()),
+                StackLayer::Dielectric { .. } => None,
+            })
+            .collect()
+    }
+
+    /// The `(stackup …)` block as KiCad 10 writes it inside `(setup …)`. A
+    /// board edge setting the old block held is kept.
+    fn block(&self, kept_edge_settings: &[String]) -> String {
+        fn layer(out: &mut String, name: &str, kind: &str, rest: &[String]) {
+            out.push_str(&format!(
+                "\n\t\t\t(layer {}\n\t\t\t\t(type {})",
+                sexp_quote(name),
+                sexp_quote(kind)
+            ));
+            for item in rest {
+                out.push_str(&format!("\n\t\t\t\t{item}"));
+            }
+            out.push_str("\n\t\t\t)");
+        }
+        let mask = [format!("(thickness {})", sexp_number(self.mask_thickness))];
+        let mut out = String::from("(stackup");
+        layer(&mut out, "F.SilkS", "Top Silk Screen", &[]);
+        layer(&mut out, "F.Paste", "Top Solder Paste", &[]);
+        layer(&mut out, "F.Mask", "Top Solder Mask", &mask);
+        let mut dielectrics = 0;
+        for entry in &self.layers {
+            match entry {
+                StackLayer::Copper { name, thickness } => layer(
+                    &mut out,
+                    name,
+                    "copper",
+                    &[format!("(thickness {})", sexp_number(*thickness))],
+                ),
+                StackLayer::Dielectric {
+                    kind,
+                    thickness,
+                    material,
+                    epsilon_r,
+                    loss_tangent,
+                } => {
+                    dielectrics += 1;
+                    let mut rest = vec![format!("(thickness {})", sexp_number(*thickness))];
+                    if let Some(material) = material {
+                        rest.push(format!("(material {})", sexp_quote(material)));
+                    }
+                    if let Some(value) = epsilon_r {
+                        rest.push(format!("(epsilon_r {})", sexp_number(*value)));
+                    }
+                    if let Some(value) = loss_tangent {
+                        rest.push(format!("(loss_tangent {})", sexp_number(*value)));
+                    }
+                    layer(&mut out, &format!("dielectric {dielectrics}"), kind, &rest);
+                }
+            }
+        }
+        layer(&mut out, "B.Mask", "Bottom Solder Mask", &mask);
+        layer(&mut out, "B.Paste", "Bottom Solder Paste", &[]);
+        layer(&mut out, "B.SilkS", "Bottom Silk Screen", &[]);
+        out.push_str(&format!(
+            "\n\t\t\t(copper_finish {})\n\t\t\t(dielectric_constraints {})",
+            sexp_quote(&self.finish),
+            if self.impedance_controlled {
+                "yes"
+            } else {
+                "no"
+            }
+        ));
+        for setting in kept_edge_settings {
+            out.push_str(&format!("\n\t\t\t{setting}"));
+        }
+        out.push_str("\n\t\t)");
+        out
+    }
+}
+
+/// Two S-expression texts say the same when only their layout differs.
+fn same_sexp(left: &str, right: &str) -> bool {
+    match (
+        konnect_sexp::parse_sexp(left),
+        konnect_sexp::parse_sexp(right),
+    ) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+fn plan_stackup(board: &str, spec: &StackupSpec) -> Result<FilePlan> {
+    let mut plan = FilePlan::default();
+    let blocks = find_direct_child_blocks(board, "kicad_pcb");
+    let block = |head: &str| {
+        blocks
+            .iter()
+            .copied()
+            .find(|(start, end)| block_head(&board[*start..*end]) == head)
+            .ok_or_else(|| anyhow!("the board has no ({head} …) block"))
+    };
+
+    // The board's copper layers from top to bottom: F.Cu, the inner layers by
+    // number, B.Cu.
+    let (start, end) = block("layers")?;
+    let layers = konnect_sexp::parse_sexp(&board[start..end])
+        .map_err(|error| anyhow!("the board's layer list does not parse: {error}"))?;
+    let mut copper: Vec<(u32, String)> = (1..)
+        .map_while(|index| layers.get(index))
+        .filter_map(|entry| entry.get(1).and_then(SexpNode::as_str))
+        .filter_map(|name| {
+            let place = match name.strip_suffix(".Cu")? {
+                "F" => 0,
+                "B" => u32::MAX,
+                inner => inner.strip_prefix("In")?.parse().ok()?,
+            };
+            Some((place, name.to_string()))
+        })
+        .collect();
+    copper.sort();
+    let board_copper: Vec<&str> = copper.iter().map(|(_, name)| name.as_str()).collect();
+    if board_copper != spec.copper_names() {
+        plan.conflict = true;
+        plan.diagnostics.push(json!({
+            "code": "copper_layers_differ",
+            "message": "The stackup's copper layers must be the board's, from top to bottom",
+            "board": board_copper,
+            "stackup": spec.copper_names(),
+        }));
+        return Ok(plan);
+    }
+
+    let (setup_start, setup_end) = block("setup")?;
+    let setup = &board[setup_start..setup_end];
+    let old = find_direct_child_blocks(setup, "setup")
+        .into_iter()
+        .find(|(start, end)| block_head(&setup[*start..*end]) == "stackup");
+    let kept: Vec<String> = old
+        .map(|(start, end)| {
+            let text = &setup[start..end];
+            find_direct_child_blocks(text, "stackup")
+                .into_iter()
+                .map(|(start, end)| text[start..end].to_string())
+                .filter(|child| {
+                    matches!(
+                        block_head(child),
+                        "edge_connector" | "castellated_pads" | "edge_plating"
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let new = spec.block(&kept);
+    match old {
+        Some((start, end)) if same_sexp(&setup[start..end], &new) => {}
+        Some((start, end)) => {
+            plan.edits.push(SexpEdit::replace(
+                setup_start + start,
+                setup_start + end,
+                new.clone(),
+            ));
+            plan.changes
+                .push(json!({ "stackup": "replaced", "previous": &setup[start..end], "new": new }));
+        }
+        None => {
+            plan.edits.push(SexpEdit::insert(
+                setup_start + "(setup".len(),
+                format!("\n\t\t{new}"),
+            ));
+            plan.changes.push(json!({ "stackup": "added", "new": new }));
+        }
+    }
+
+    let (general_start, general_end) = block("general")?;
+    let general = &board[general_start..general_end];
+    let wanted = format!("(thickness {})", sexp_number(spec.board_thickness()));
+    match find_direct_child_blocks(general, "general")
+        .into_iter()
+        .find(|(start, end)| block_head(&general[*start..*end]) == "thickness")
+    {
+        Some((start, end)) if same_sexp(&general[start..end], &wanted) => {}
+        Some((start, end)) => {
+            plan.changes
+                .push(json!({ "board_thickness": wanted, "previous": &general[start..end] }));
+            plan.edits.push(SexpEdit::replace(
+                general_start + start,
+                general_start + end,
+                wanted,
+            ));
+        }
+        None => bail!("the board's (general …) block has no thickness"),
+    }
+    Ok(plan)
+}
+
+async fn handle_set_board_stackup(args: &Value, ctx: &ToolContext) -> Result<CallToolResult> {
+    let common = match parse_common_args(args)? {
+        Ok(common) => common,
+        Err(result) => return Ok(result),
+    };
+    let spec = match StackupSpec::from_args(args) {
+        Ok(spec) => spec,
+        Err(result) => return Ok(result),
+    };
+    let planner: Planner = Arc::new(move |board: &str| plan_stackup(board, &spec));
+    run_saved_board_edit(ctx, common, "set_board_stackup", planner).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STACK_BOARD: &str = "(kicad_pcb\n\t(general\n\t\t(thickness 1.6)\n\t)\n\t(layers\n\t\t(0 \"F.Cu\" signal)\n\t\t(4 \"In1.Cu\" power)\n\t\t(2 \"B.Cu\" signal)\n\t\t(1 \"F.Mask\" user)\n\t)\n\t(setup\n\t\t(pad_to_mask_clearance 0.05)\n\t)\n)\n";
+
+    fn stack_args(inner: &str) -> Value {
+        json!({ "finish": "ENIG", "impedance_controlled": true, "layers": [
+            { "copper": "F.Cu", "thickness_mm": 0.035 },
+            { "dielectric": "prepreg", "thickness_mm": 0.0994, "material": "3313", "epsilon_r": 4.1, "loss_tangent": 0.02 },
+            { "copper": inner, "thickness_mm": 0.0152 },
+            { "dielectric": "core", "thickness_mm": 1.265 },
+            { "copper": "B.Cu", "thickness_mm": 0.035 },
+        ]})
+    }
+
+    #[test]
+    fn a_stackup_is_added_replaced_and_then_left_alone() {
+        let spec = StackupSpec::from_args(&stack_args("In1.Cu")).unwrap();
+        let plan = plan_stackup(STACK_BOARD, &spec).unwrap();
+        assert_eq!(plan.changes.len(), 2);
+        let edited = apply_edits(STACK_BOARD.to_string(), plan.edits);
+        assert!(edited.contains("(thickness 1.4696)"), "{edited}");
+        assert!(edited.contains("(dielectric_constraints yes)"));
+        assert!(edited.contains("(pad_to_mask_clearance 0.05)"));
+        assert!(plan_stackup(&edited, &spec).unwrap().changes.is_empty());
+
+        // An edge setting of the old block survives a replacement.
+        let edged = edited.replace(
+            "(dielectric_constraints yes)",
+            "(dielectric_constraints yes)\n\t\t\t(edge_connector bevelled)",
+        );
+        assert!(plan_stackup(&edged, &spec).unwrap().changes.is_empty());
+        let mut other = spec.clone();
+        other.finish = "HAL lead-free".to_string();
+        let replaced = apply_edits(edged.clone(), plan_stackup(&edged, &other).unwrap().edits);
+        assert!(replaced.contains("(copper_finish \"HAL lead-free\")"));
+        assert!(replaced.contains("(edge_connector bevelled)"));
+        assert_eq!(replaced.matches("(stackup").count(), 1);
+    }
+
+    #[test]
+    fn a_stackup_of_other_copper_layers_is_a_conflict() {
+        let spec = StackupSpec::from_args(&stack_args("In2.Cu")).unwrap();
+        let plan = plan_stackup(STACK_BOARD, &spec).unwrap();
+        assert!(plan.conflict && plan.edits.is_empty());
+    }
+
+    #[test]
+    fn a_malformed_stackup_is_refused() {
+        let mut twice = stack_args("In1.Cu");
+        twice["layers"].as_array_mut().unwrap().remove(1);
+        let mut thin = stack_args("In1.Cu");
+        thin["layers"][0]["thickness_mm"] = json!(0);
+        let mut both = stack_args("In1.Cu");
+        both["layers"][0]["dielectric"] = json!("core");
+        for args in [twice, thin, both, json!({ "layers": [] })] {
+            assert!(StackupSpec::from_args(&args).is_err(), "{args}");
+        }
+    }
 
     const LIBRARY_QFN: &str = r#"(footprint "QFN"
 	(version 20241229)
