@@ -1324,6 +1324,41 @@ pub fn tools() -> Vec<ToolDef> {
         )
         .with_board_access(crate::tools::BoardAccess::LivePreferredWithFallback),
         tool!(
+            "add_rule_area",
+            "Add a rule area (KiCad's keepout) on one or more layers: a named polygon that \
+             forbids what its keepout flags name (copper, vias, tracks, pads, footprints) and \
+             allows the rest. Every flag defaults to false, so name each one the area must \
+             forbid. A footprint keepout is judged by DRC on footprints' courtyards. Live \
+             KiCad only: the area is created through IPC and nothing is refilled; save the \
+             board afterwards.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board":  { "type": "string", "description": "Path to the .kicad_pcb file" },
+                    "layers": {
+                        "type": "array",
+                        "description": "Layer names the area applies to, e.g. [\"F.Cu\"]",
+                        "items": { "type": "string" },
+                        "minItems": 1
+                    },
+                    "points": {
+                        "type": "array",
+                        "description": "Polygon vertices as [{x, y}], in mm",
+                        "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } } }
+                    },
+                    "name": { "type": "string", "description": "Rule area name, as shown in pcbnew's properties" },
+                    "keepout_copper":     { "type": "boolean", "default": false },
+                    "keepout_vias":       { "type": "boolean", "default": false },
+                    "keepout_tracks":     { "type": "boolean", "default": false },
+                    "keepout_pads":       { "type": "boolean", "default": false },
+                    "keepout_footprints": { "type": "boolean", "default": false }
+                },
+                "required": ["board", "layers", "points"]
+            }),
+            |args, ctx| async move { handle_add_rule_area(args, ctx).await }
+        )
+        .with_board_access(crate::tools::BoardAccess::LiveOnly),
+        tool!(
             "delete_zone",
             "Delete one zone (copper pour, keepout or other rule area) from the board KiCad \
              holds open, selected by its UUID or by its name. A name that matches more than \
@@ -2835,6 +2870,98 @@ pub(crate) async fn add_zone_impl(
     body["fallback_reason"] = fallback_reason.evidence();
     body["warning"] = json!(fallback_reason.warning());
     Ok(CallToolResult::json(&body))
+}
+
+async fn handle_add_rule_area(
+    args: &serde_json::Value,
+    ctx: &ToolContext,
+) -> anyhow::Result<CallToolResult> {
+    let board_path = get_path(args, "board")?;
+    let layers: Vec<String> = match args["layers"].as_array() {
+        Some(a) if !a.is_empty() => match a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()
+        {
+            Some(v) => v,
+            None => return Ok(CallToolResult::error("'layers' must be layer names")),
+        },
+        _ => return Ok(CallToolResult::error("Missing 'layers' array")),
+    };
+    let unknown: Vec<&str> = layers
+        .iter()
+        .filter(|l| {
+            builders::layer_from_name(l)
+                == konnect_ipc::gen::kiapi::board::types::BoardLayer::BlUndefined
+        })
+        .map(String::as_str)
+        .collect();
+    if !unknown.is_empty() {
+        return Ok(CallToolResult::error(format!(
+            "Unknown layer name(s): {}",
+            unknown.join(", ")
+        )));
+    }
+    let points: Vec<(f64, f64)> = match args["points"].as_array() {
+        Some(a) => a
+            .iter()
+            .filter_map(|p| Some((p["x"].as_f64()?, p["y"].as_f64()?)))
+            .collect(),
+        None => return Ok(CallToolResult::error("Missing 'points' array")),
+    };
+    if points.len() < 3 {
+        return Ok(CallToolResult::error(
+            "A rule area requires at least 3 points",
+        ));
+    }
+    let name = args["name"].as_str().unwrap_or("").to_string();
+    let flag = |key: &str| args[key].as_bool().unwrap_or(false);
+    let (copper, vias, tracks, pads, footprints) = (
+        flag("keepout_copper"),
+        flag("keepout_vias"),
+        flag("keepout_tracks"),
+        flag("keepout_pads"),
+        flag("keepout_footprints"),
+    );
+    if !(copper || vias || tracks || pads || footprints) {
+        return Ok(CallToolResult::error(
+            "A rule area with no keepout flag forbids nothing; set at least one keepout_* flag",
+        ));
+    }
+
+    let (layers_ipc, points_ipc, name_ipc) = (layers.clone(), points.clone(), name.clone());
+    let attempt = attempt_ipc_write(ctx, &board_path, "rule area", move |c| {
+        c.add_rule_area(&konnect_ipc::builders::RuleAreaSpec {
+            layers: &layers_ipc,
+            points: &points_ipc,
+            name: &name_ipc,
+            keepout_copper: copper,
+            keepout_vias: vias,
+            keepout_tracks: tracks,
+            keepout_pads: pads,
+            keepout_footprints: footprints,
+        })
+    })
+    .await?;
+    match attempt {
+        BoardWrite::Refused(err) => Ok(err),
+        BoardWrite::File(reason) => Ok(CallToolResult::error(format!(
+            "No live KiCad holds this board, and add_rule_area works over IPC alone; open the \
+             board in KiCad and retry. ({})",
+            reason.evidence()
+        ))),
+        BoardWrite::Ipc(zone_id) => Ok(CallToolResult::json(&json!({
+            "source": "ipc",
+            "zone_id": zone_id,
+            "name": name,
+            "layers": layers,
+            "point_count": points.len(),
+            "keepout": {
+                "copper": copper, "vias": vias, "tracks": tracks,
+                "pads": pads, "footprints": footprints
+            }
+        }))),
+    }
 }
 
 async fn handle_add_zone(

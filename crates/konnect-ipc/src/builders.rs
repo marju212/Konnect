@@ -410,6 +410,81 @@ pub fn build_zone(spec: &ZoneSpec<'_>, net_code: i32) -> kiapi::board::types::Zo
     }
 }
 
+/// What a rule area (keepout) built by [`build_rule_area`] holds.
+pub struct RuleAreaSpec<'a> {
+    /// Board layers the area applies to, e.g. `["F.Cu"]`.
+    pub layers: &'a [String],
+    /// Outline vertices in mm. The loop is closed for you.
+    pub points: &'a [(f64, f64)],
+    /// Name as shown in pcbnew's rule area properties; empty leaves it unnamed.
+    pub name: &'a str,
+    pub keepout_copper: bool,
+    pub keepout_vias: bool,
+    pub keepout_tracks: bool,
+    pub keepout_pads: bool,
+    pub keepout_footprints: bool,
+}
+
+/// Build a rule area `Zone` (KiCad's keepout) for `create_items`. A rule area
+/// has no net and no fill; what it forbids is in its `RuleAreaSettings`.
+pub fn build_rule_area(spec: &RuleAreaSpec<'_>) -> kiapi::board::types::Zone {
+    use kiapi::board::types::{
+        PlacementRuleSourceType, RuleAreaSettings, ZoneBorderSettings, ZoneBorderStyle, ZoneType,
+    };
+
+    let outline = kiapi::common::types::PolySet {
+        polygons: vec![kiapi::common::types::PolygonWithHoles {
+            outline: Some(kiapi::common::types::PolyLine {
+                nodes: spec
+                    .points
+                    .iter()
+                    .map(|&(x, y)| kiapi::common::types::PolyLineNode {
+                        geometry: Some(kiapi::common::types::poly_line_node::Geometry::Point(
+                            vec2(x, y),
+                        )),
+                    })
+                    .collect(),
+                closed: true,
+            }),
+            holes: vec![],
+        }],
+    };
+
+    kiapi::board::types::Zone {
+        id: None, // KiCAD assigns the ID
+        r#type: ZoneType::ZtRuleArea as i32,
+        layers: spec
+            .layers
+            .iter()
+            .map(|layer| layer_from_name(layer) as i32)
+            .collect(),
+        outline: Some(outline),
+        name: spec.name.to_string(),
+        priority: 0,
+        filled: false,
+        filled_polygons: vec![],
+        border: Some(ZoneBorderSettings {
+            style: ZoneBorderStyle::ZbsDiagonalEdge as i32,
+            pitch: Some(distance(ZONE_BORDER_PITCH_MM)),
+        }),
+        locked: kiapi::common::types::LockedState::LsUnlocked as i32,
+        layer_properties: vec![],
+        settings: Some(kiapi::board::types::zone::Settings::RuleAreaSettings(
+            RuleAreaSettings {
+                keepout_copper: spec.keepout_copper,
+                keepout_vias: spec.keepout_vias,
+                keepout_tracks: spec.keepout_tracks,
+                keepout_pads: spec.keepout_pads,
+                keepout_footprints: spec.keepout_footprints,
+                placement_enabled: false,
+                placement_source_type: PlacementRuleSourceType::PrstUnknown as i32,
+                placement_source: String::new(),
+            },
+        )),
+        parent: None,
+    }
+}
+
 /// Pack a protobuf message into a prost_types::Any.
 pub fn pack_any<M: prost::Message>(msg: &M, type_name: &str) -> prost_types::Any {
     let mut buf = Vec::new();
@@ -751,6 +826,45 @@ pub(crate) mod tests {
     /// and the board, so every user-visible choice is asserted here: the mock
     /// server echoes requests back rather than running KiCad's parser, so no
     /// transport test can check a zone's contents for us.
+    #[test]
+    fn rule_area_carries_its_layers_flags_and_name() {
+        use kiapi::board::types::{zone::Settings, ZoneType};
+        let layers = vec!["F.Cu".to_string(), "B.Cu".to_string()];
+        let points = [(1.0, 2.0), (6.0, 2.0), (6.0, 7.0), (1.0, 7.0)];
+        let zone = build_rule_area(&RuleAreaSpec {
+            layers: &layers,
+            points: &points,
+            name: "lock access",
+            keepout_copper: false,
+            keepout_vias: false,
+            keepout_tracks: false,
+            keepout_pads: false,
+            keepout_footprints: true,
+        });
+        assert_eq!(zone.r#type, ZoneType::ZtRuleArea as i32);
+        assert_eq!(zone.name, "lock access");
+        assert_eq!(
+            zone.layers,
+            vec![
+                kiapi::board::types::BoardLayer::BlFCu as i32,
+                kiapi::board::types::BoardLayer::BlBCu as i32
+            ]
+        );
+        assert!(zone.id.is_none(), "KiCAD assigns the id");
+        let Some(Settings::RuleAreaSettings(rules)) = zone.settings else {
+            panic!("expected rule area settings");
+        };
+        assert!(rules.keepout_footprints);
+        assert!(!rules.keepout_tracks && !rules.keepout_vias && !rules.keepout_copper);
+        assert!(!rules.placement_enabled);
+        let line = zone.outline.expect("outline").polygons[0]
+            .outline
+            .clone()
+            .expect("polyline");
+        assert!(line.closed);
+        assert_eq!(line.nodes.len(), 4);
+    }
+
     #[test]
     fn build_zone_carries_layer_net_outline_and_the_caller_s_choices() {
         use kiapi::board::types::{IslandRemovalMode, ZoneConnectionStyle, ZoneFillMode, ZoneType};

@@ -2960,6 +2960,25 @@ impl KiCadIpcClient {
             .filter(|id| !id.is_empty()))
     }
 
+    /// Create one rule area (keepout). Nothing is refilled: a rule area has no
+    /// fill of its own, and the copper pours around it are refilled when the
+    /// caller asks. Returns the id KiCad gave it, when it reports one.
+    pub fn add_rule_area(
+        &self,
+        spec: &crate::builders::RuleAreaSpec<'_>,
+    ) -> Result<Option<String>> {
+        let zone = crate::builders::build_rule_area(spec);
+        let any = crate::builders::pack_any(&zone, "kiapi.board.types.Zone");
+        let created = self.create_items_returning(vec![any])?;
+        Ok(created
+            .iter()
+            .find(|item| crate::builders::any_is(item, "kiapi.board.types.Zone"))
+            .and_then(|item| kiapi::board::types::Zone::decode(item.value.as_slice()).ok())
+            .and_then(|zone| zone.id)
+            .map(|id| id.value)
+            .filter(|id| !id.is_empty()))
+    }
+
     /// Create every track and via in `tracks` and `vias` on `document` as one
     /// commit: a single undo step in KiCad.
     ///
