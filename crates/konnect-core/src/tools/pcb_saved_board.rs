@@ -245,6 +245,42 @@ pub(crate) fn tools() -> Vec<ToolDef> {
         )
         .with_board_access(BoardAccess::LivePreferredWithFallback),
         tool!(
+            "set_board_solder_mask",
+            "Set the board's own solder-mask values (Board Setup > Solder Mask/Paste): the \
+             mask's expansion round every pad that carries no margin of its own \
+             (pad_to_mask_clearance) and the narrowest web of mask KiCad keeps between two \
+             openings (solder_mask_min_width). A value left out stays as it is; pads and \
+             footprints with a margin of their own keep it. Defaults to a dry run; apply \
+             requires its plan revision. KiCad 10's IPC API does not carry these values, so the \
+             apply saves the open board, edits the saved file and has KiCad revert to it: \
+             unsaved edits are saved and KiCad's undo history ends. With no KiCad holding the \
+             board, the file alone is edited. Refill the zones and plot again afterwards: the \
+             mask layers follow the values.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "board": {
+                        "type": "string",
+                        "description": ".kicad_pcb path, open in KiCad or closed"
+                    },
+                    "pad_to_mask_clearance_mm": {
+                        "type": "number", "minimum": -1, "maximum": 2,
+                        "description": "Mask expansion round a pad in mm; 0 opens the mask at the pad's own size"
+                    },
+                    "solder_mask_min_width_mm": {
+                        "type": "number", "minimum": 0, "maximum": 1,
+                        "description": "Narrowest web of mask between two openings in mm; 0 keeps every web"
+                    },
+                    "dry_run": { "type": "boolean", "default": true, "description": "Plan and report without changing anything" },
+                    "expected_plan_revision": { "type": "string", "description": "Required for apply; the revision the latest dry run returned" }
+                },
+                "required": ["board"],
+                "additionalProperties": false
+            }),
+            |args, ctx| async move { handle_set_board_solder_mask(args, ctx).await }
+        )
+        .with_board_access(BoardAccess::LivePreferredWithFallback),
+        tool!(
             "set_board_title_block",
             "Set the title, date, revision and company of the board's title block (KiCad's Page \
              Settings); the Gerber job file takes the revision from it. Fields left out and the \
@@ -2306,6 +2342,101 @@ async fn handle_set_board_stackup(args: &Value, ctx: &ToolContext) -> Result<Cal
     run_saved_board_edit(ctx, common, "set_board_stackup", planner).await
 }
 
+/// The solder-mask values of the board's `(setup …)` block: each given value
+/// replaces its token, or is added after the stackup when the board has none
+/// (KiCad leaves `solder_mask_min_width` out while it is 0).
+fn plan_solder_mask(
+    board: &str,
+    clearance: Option<f64>,
+    min_width: Option<f64>,
+) -> Result<FilePlan> {
+    let mut plan = FilePlan::default();
+    let (setup_start, setup_end) = find_direct_child_blocks(board, "kicad_pcb")
+        .into_iter()
+        .find(|(start, end)| block_head(&board[*start..*end]) == "setup")
+        .ok_or_else(|| anyhow!("the board has no (setup …) block"))?;
+    let setup = &board[setup_start..setup_end];
+    let children = find_direct_child_blocks(setup, "setup");
+    let child = |head: &str| {
+        children
+            .iter()
+            .copied()
+            .find(|(start, end)| block_head(&setup[*start..*end]) == head)
+    };
+    // A new token goes after the last of these the board has, as KiCad orders them.
+    let mut insert_at = ["stackup", "pad_to_mask_clearance"]
+        .iter()
+        .filter_map(|head| child(head))
+        .map(|(_, end)| end)
+        .max()
+        .unwrap_or("(setup".len());
+    for (name, value) in [
+        ("pad_to_mask_clearance", clearance),
+        ("solder_mask_min_width", min_width),
+    ] {
+        let Some(value) = value else { continue };
+        let wanted = format!("({name} {})", sexp_number(value));
+        match child(name) {
+            Some((start, end)) if same_sexp(&setup[start..end], &wanted) => {}
+            Some((start, end)) => {
+                plan.changes
+                    .push(json!({ name: value, "previous": &setup[start..end] }));
+                plan.edits.push(SexpEdit::replace(
+                    setup_start + start,
+                    setup_start + end,
+                    wanted,
+                ));
+                insert_at = insert_at.max(end);
+            }
+            // KiCad reads a missing minimum width as 0.
+            None if name == "solder_mask_min_width" && value == 0.0 => {}
+            None => {
+                plan.changes
+                    .push(json!({ name: value, "previous": Value::Null }));
+                plan.edits.push(SexpEdit::insert(
+                    setup_start + insert_at,
+                    format!("\n\t\t{wanted}"),
+                ));
+            }
+        }
+    }
+    Ok(plan)
+}
+
+async fn handle_set_board_solder_mask(args: &Value, ctx: &ToolContext) -> Result<CallToolResult> {
+    let common = match parse_common_args(args)? {
+        Ok(common) => common,
+        Err(result) => return Ok(result),
+    };
+    let number = |field: &str, low: f64, high: f64| match &args[field] {
+        Value::Null => Ok(None),
+        value => match value.as_f64() {
+            Some(number) if (low..=high).contains(&number) => Ok(Some(number)),
+            _ => Err(invalid_argument(
+                field,
+                format!("must be a number from {low} to {high} mm"),
+            )),
+        },
+    };
+    let clearance = match number("pad_to_mask_clearance_mm", -1.0, 2.0) {
+        Ok(value) => value,
+        Err(result) => return Ok(result),
+    };
+    let min_width = match number("solder_mask_min_width_mm", 0.0, 1.0) {
+        Ok(value) => value,
+        Err(result) => return Ok(result),
+    };
+    if clearance.is_none() && min_width.is_none() {
+        return Ok(invalid_argument(
+            "pad_to_mask_clearance_mm",
+            "give pad_to_mask_clearance_mm, solder_mask_min_width_mm or both",
+        ));
+    }
+    let planner: Planner =
+        Arc::new(move |board: &str| plan_solder_mask(board, clearance, min_width));
+    run_saved_board_edit(ctx, common, "set_board_solder_mask", planner).await
+}
+
 async fn handle_set_board_title_block(args: &Value, ctx: &ToolContext) -> Result<CallToolResult> {
     let common = match parse_common_args(args)? {
         Ok(common) => common,
@@ -2365,6 +2496,45 @@ mod tests {
         assert!(replaced.contains("(copper_finish \"HAL lead-free\")"));
         assert!(replaced.contains("(edge_connector bevelled)"));
         assert_eq!(replaced.matches("(stackup").count(), 1);
+    }
+
+    #[test]
+    fn the_solder_mask_values_are_replaced_added_and_then_left_alone() {
+        let plan = plan_solder_mask(STACK_BOARD, Some(0.0), None).unwrap();
+        assert_eq!(plan.changes.len(), 1);
+        let edited = apply_edits(STACK_BOARD.to_string(), plan.edits);
+        assert!(
+            edited.contains("(setup\n\t\t(pad_to_mask_clearance 0)\n\t)"),
+            "{edited}"
+        );
+        assert!(plan_solder_mask(&edited, Some(0.0), Some(0.0))
+            .unwrap()
+            .changes
+            .is_empty());
+
+        // A minimum width the board does not hold goes in after the clearance.
+        let plan = plan_solder_mask(&edited, Some(0.05), Some(0.1)).unwrap();
+        assert_eq!(plan.changes.len(), 2);
+        let widened = apply_edits(edited, plan.edits);
+        assert!(
+            widened.contains("(pad_to_mask_clearance 0.05)\n\t\t(solder_mask_min_width 0.1)\n\t)"),
+            "{widened}"
+        );
+        assert!(plan_solder_mask(&widened, Some(0.05), Some(0.1))
+            .unwrap()
+            .changes
+            .is_empty());
+
+        // A board with no clearance token gets one at the head of its setup.
+        let bare = STACK_BOARD.replace("\n\t\t(pad_to_mask_clearance 0.05)", "");
+        let added = apply_edits(
+            bare.clone(),
+            plan_solder_mask(&bare, Some(0.0), None).unwrap().edits,
+        );
+        assert!(
+            added.contains("(setup\n\t\t(pad_to_mask_clearance 0)\n\t)"),
+            "{added}"
+        );
     }
 
     #[test]

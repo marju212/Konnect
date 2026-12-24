@@ -13,7 +13,7 @@ Compatibility notes for removed or narrowed arguments are recorded in
 ## Overview
 
 - **21 toolsets** organized into 10 categories
-- **245 registered tools** + **7 always-visible meta-tools** = **252 total**
+- **246 registered tools** + **7 always-visible meta-tools** = **253 total**
 - **Discovery pattern**: the server pre-loads only the **starter kit** (`project`, `config`) so baseline `tools/list` costs ~2K tokens instead of ~23K. The LLM reads `list_toolboxes` → calls `load_toolset(name)` to expose additional tools on demand; `unload_toolset(name)` prunes them. `tools/list_changed` is notified on every mutation. If the LLM calls a tool whose toolset isn't loaded, the error names the owning toolset so recovery is a single `load_toolset` hop. `load_toolset` also accepts an array of names to load several toolsets with a single `tools/list` refresh.
 - **Observability**: every `tools/call` is recorded — ring buffer of the last 100 calls + per-tool counters + JSONL at `<konnect dir>/logs/calls.jsonl`. The LLM self-diagnoses via `get_recent_calls` and `server_stats`.
 
@@ -404,7 +404,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 
 ## Verification
 
-### `verification` · 16 tools
+### `verification` · 17 tools
 **Purpose:** DRC, design rules, layer constraints, clearance checks, KiCAD UI control. ERC lives in `sch_export` (`run_erc`), not here.
 **Source:** [`crates/konnect-core/src/tools/verification.rs`](crates/konnect-core/src/tools/verification.rs)
 
@@ -425,6 +425,7 @@ the router or relying on the KiCad ActionPlugin workflow.
 | `restore_library_pad_data` | Give placed footprints back what their library footprints define and an IPC placement, move or schematic sync loses: each pad's fabrication property (heatsink, fiducial, BGA), zone connection, clearance, mask and paste margins and thermal-spoke settings, and the footprint's own overrides. Adds only what the library has and the board lacks. Dry run by default; the apply saves the open board, edits the saved file and has KiCad revert to it (undo history ends), or edits the file alone when no KiCad holds the board. |
 | `remove_footprint_fields` | Remove one named field (not Reference, Value, Datasheet or Description) from placed footprints, on every footprint or the named references. Dry run by default; the apply saves the open board, edits the saved file and has KiCad revert to it, or edits the file alone when no KiCad holds the board. |
 | `set_board_stackup` | Write the board's physical stackup: copper layers and dielectrics from top to bottom with thickness, material, εr and loss tangent, solder mask, copper finish and impedance control; the board thickness becomes the stack's sum. Replaces the whole stackup; the copper layers must be the board's own. Dry run by default; the apply saves the open board, edits the saved file and has KiCad revert to it, or edits the file alone when no KiCad holds the board. |
+| `set_board_solder_mask` | Set the board's own solder-mask values: the mask's expansion round every pad without a margin of its own (`pad_to_mask_clearance`) and the narrowest web of mask kept between two openings (`solder_mask_min_width`). A value left out stays. Dry run by default; applied as `set_board_stackup` is. |
 | `set_board_title_block` | Set the board's title, date, revision and company; the Gerber job file takes the revision from it. Fields left out and the comments stay. Dry run by default; applied as `set_board_stackup` is. |
 
 ---
